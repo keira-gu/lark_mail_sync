@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """发票 PDF 信息识别测试（夹具仿自真实发票的 pypdf 抽取文本，已全部脱敏）。"""
-from lark_mail_sync.invoice import date_to_ms, extract_invoice_info, parse_invoice_text
+from lark_mail_sync.invoice import (
+    date_to_ms, extract_invoice_info, parse_invoice_text, pick_invoice_info,
+)
 
 # A B C Logistics 版式（Invoice 1001 原文截取）
 ABC_TEXT = """Page 1 of 1
@@ -139,3 +141,117 @@ def test_amount_extraction():
 def test_date_to_ms():
     assert date_to_ms("2026-10-01") == 1790812800000  # UTC 零点（1790812800 整除 86400）
     assert date_to_ms("bad") is None
+
+
+# 清关服务商版式（I/S 类型后缀，2026-12-02 真票定版，全脱敏）：
+# 发票号=数字+空格+类型字母（I/S）；DATE 是 DD/MM（TERMS Net 10 自洽：06/11+10天=16/11）；
+# I→CUSTOMS SERVICE / S→DUTY（用户口径）
+TYPED_I_TEXT = """Acme Customs Brokerage Inc.
+11420 Example Way
+Richmond BC  V7A 0A0
+5550000000
+billing@example.com
+GST/HST Registration No.: 123456789RT0001
+
+INVOICE
+BILL TO
+Acme International Inc.
+500 Commerce Blvd
+INVOICE 17900 I
+DATE 06/11/2026
+TERMS Net 10
+DUE DATE 16/11/2026
+DATE ACTIVITY DESCRIPTION QTY RATE AMOUNT
+ENTRY FEE 10203040000000
+TSTU9999999
+1 75.00 75.00
+PAYMENT METHOD
+EMT ： accounting@example.com
+WIRE TRANFER (by request)
+SUBTOTAL 75.00
+GST @ 5% 3.75
+TOTAL 78.75
+BALANCE DUE CAD 78.75
+TAX SUMMARY
+RATE TAX NET
+GST @ 5% 3.75 75.00
+Page 1 of 1"""
+
+TYPED_S_TEXT = """Acme Customs Brokerage Inc.
+11420 Example Way
+INVOICE
+BILL TO
+Acme International Inc.
+INVOICE 17901 S
+DATE 06/11/2026
+TERMS Net 10
+DUE DATE 16/11/2026
+DATE ACTIVITY DESCRIPTION QTY RATE AMOUNT
+DUTY 10203040000001
+TSTU9999998
+1 120.00 120.00
+SUBTOTAL 120.00
+TOTAL 126.00
+BALANCE DUE CAD 126.00
+Page 1 of 1"""
+
+
+def test_typed_invoice_no_and_fee_item():
+    info = parse_invoice_text(TYPED_I_TEXT)
+    assert info["invoice_no"] == "17900 I"          # 后缀 I 是发票号一部分
+    assert info["fee_item"] == "CUSTOMS SERVICE"     # I → 费用项映射
+    assert info["vendor"] == "Acme Customs Brokerage Inc."
+    assert info["our_company"] == "Acme International Inc."
+    assert info["currency"] == "CAD"
+    assert info["issue_date"] == "2026-11-06"       # DD/MM 消歧（非 06-11）
+    assert info["due_date"] == "2026-11-16"          # 06/11+Net10=16/11 自洽
+    assert info["amount"] == "78.75"
+
+
+def test_typed_s_suffix_maps_duty():
+    info = parse_invoice_text(TYPED_S_TEXT)
+    assert info["invoice_no"] == "17901 S"
+    assert info["fee_item"] == "DUTY"
+
+
+def test_typed_rule_not_triggered_by_plain_layouts():
+    # 通用版式回归：typed 规则不得误伤（INVOICE 数字 后跟换行/大小写混排词）
+    assert parse_invoice_text(ABC_TEXT)["invoice_no"] == "1001"
+    assert parse_invoice_text(BLUEGATE_TEXT)["invoice_no"] == "INV-100001"
+    assert parse_invoice_text(NORTHLINE_TEXT)["invoice_no"] == "1005"
+    assert parse_invoice_text(QUICKBOOKS_TEXT)["invoice_no"] == "1006"
+
+
+def test_date_pair_disambiguation_regression():
+    # Northline 18/10 只能 DD/MM（旧规则本来就对）
+    info = parse_invoice_text(NORTHLINE_TEXT)
+    assert info["issue_date"] == "2026-10-18" and info["due_date"] == "2026-11-17"
+    # ABC 10/01→10/31 MM/DD（间隔 30 天，两 token 同族自洽）
+    info = parse_invoice_text(ABC_TEXT)
+    assert info["issue_date"] == "2026-10-01" and info["due_date"] == "2026-10-31"
+
+
+# ---- 多 PDF 择优（2026-12-02 实踩：报关发票在前、真发票在后的附件组合） ----
+def test_pick_invoice_info_prefers_complete_and_clean():
+    sap_misparse = {"vendor": "Invoice no. 9090909", "invoice_no": "9090909",
+                    "amount": "2.34"}          # vendor 误抓（以 Invoice 开头）→ 分低
+    real = {"vendor": "Beta Logistics Inc.", "invoice_no": "30001",
+            "amount": "4,395.47"}
+    assert pick_invoice_info([sap_misparse, real]) == real      # 后出现但分高
+    assert pick_invoice_info([real, sap_misparse]) == real      # 先出现且分高
+
+
+def test_pick_invoice_info_partial_fallbacks():
+    no_number = {"vendor": "Bluegate Transport", "amount": "375.00"}
+    empty = {}
+    assert pick_invoice_info([empty, no_number]) == no_number   # 空解析不占位
+    scanned = {"vendor": ""}                                     # 只有残缺 vendor
+    assert pick_invoice_info([scanned, no_number]) == no_number
+    assert pick_invoice_info([]) == {}
+    assert pick_invoice_info([{}, {}]) == {}
+
+
+def test_pick_first_on_tie():
+    a = {"vendor": "ACME Inc.", "invoice_no": "1", "amount": "10.00"}
+    b = {"vendor": "BETA Inc.", "invoice_no": "2", "amount": "20.00"}
+    assert pick_invoice_info([a, b]) == a          # 同分取先出现者

@@ -104,6 +104,25 @@ def test_invoice_pdf_amount_fallback(tmp_path, monkeypatch):
     assert "未识别发票金额" not in (recs[0].get("异常报错") or "")
 
 
+def test_invoice_pdf_amount_beats_body(tmp_path, monkeypatch):
+    """正文与 PDF 金额冲突时 PDF 优先（发票=权威凭证，2026-12-02 用户拍板翻转）。"""
+    import lark_mail_sync.sync as sync_mod
+    t = FakeTransport()
+    t.file_contents["https://fake.lark.test/file/a1"] = b"PDF"
+    body = "Confirmed. TSTU0000013 TK-26000013 13 Total 100.00"  # 正文 100
+    _seed(t, [
+        msg("c1", "Confirm X", body=body),
+        msg("i1", "Confirm X", attachments=[att("a1", "Inv.pdf")]),
+    ])
+    monkeypatch.setattr(sync_mod, "extract_invoice_info", lambda content: {"amount": "375.00"})
+    svc, t, _ = make_service(tmp_path, t)
+    svc.run(incremental=False)
+    recs = list(t.records.values())
+    assert len(recs) == 1
+    assert recs[0]["发票金额"] == 375.0       # PDF 赢，不是正文的 100.00
+    assert recs[0]["摊分金额"] == 375.0
+
+
 def test_real_shape_base64_body_confirm_in_body(tmp_path):
     """2026-11-05 真实邮件：主题无 confirm、正文 URL-safe base64 且无换行；
     同主题的发票转发（无 confirm）只当附件来源。"""
@@ -278,3 +297,36 @@ def test_dry_run_no_writes(tmp_path):
     assert stats.records_created == 0
     assert t.records == {} and t.uploads == []
     assert state.processed == set()
+
+
+def test_multi_pdf_picks_best_invoice(tmp_path, monkeypatch):
+    """2026-12-02 实踩：附件=报关SAP发票(劣质解析在前)+真发票(在后)
+    → 择优取真发票字段与金额，而非首份。"""
+    import lark_mail_sync.sync as sync_mod
+    t = FakeTransport()
+    t.file_contents["https://fake.lark.test/file/a1"] = b"PDF-SAP"
+    t.file_contents["https://fake.lark.test/file/a2"] = b"PDF-REAL"
+
+    def fake_extract(content):
+        if content == b"PDF-SAP":   # 报关发票：vendor 误抓 + 金额劣
+            return {"vendor": "Invoice no. 9090909",
+                    "invoice_no": "9090909", "amount": "2.34"}
+        return {"vendor": "Beta Logistics Inc.", "invoice_no": "30001",
+                "amount": "4,395.47", "currency": "CAD"}
+
+    monkeypatch.setattr(sync_mod, "extract_invoice_info", fake_extract)
+    body = "Confirmed. TSTU0000013 TK-26000013 13 Total 4300.00"  # 正文金额也别抢
+    _seed(t, [
+        msg("c1", "Confirm X", body=body),
+        msg("i1", "Confirm X", attachments=[
+            att("a1", "CUSTOMS_SAP_INVOICE.pdf"),
+            att("a2", "Invoice_30001_from_Beta_Logistics.pdf"),
+        ]),
+    ])
+    svc, t, _ = make_service(tmp_path, t)
+    svc.run(incremental=False)
+    recs = list(t.records.values())
+    assert len(recs) == 1
+    assert recs[0]["发票金额"] == 4395.47           # 真发票金额（非 2.34 非 4300）
+    assert recs[0]["服务商名称"] == "Beta Logistics Inc."
+    assert recs[0]["发票号"] == "30001"

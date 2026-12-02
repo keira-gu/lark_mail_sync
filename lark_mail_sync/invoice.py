@@ -1,26 +1,38 @@
 # -*- coding: utf-8 -*-
-"""发票 PDF 信息识别（2026-11-05 按真实发票定版）。
+"""发票 PDF 信息识别（2026-11-05 按真实发票定版；12-02 增补清关服务商版式（I/S 类型后缀））。
 
-已验证的三种版式：
+已验证的四种版式：
 - A B C Logistics / Northline（表格式）：
     抬头首行=服务商；BILL TO 下一行=我司；`INVOICE 1001`=发票号；
     `DATE 10/01/2026`=开票日期（北美 MM/DD）；`DUE DATE 11/04/2026`=到期；
     `CURRENCY\\nCAD` 或 `BALANCE DUE CAD 185.00`=币种
 - Bluegate Transport：`Invoice No. INV-100001`、ISO 日期 `2026-10-23`、
     `Balance Due $375.00 CAD`（币种在金额后）
+- 清关服务商版式（2026-12-02 真票定版，夹具已脱敏）：
+    `INVOICE 17900 I`=发票号带类型后缀（I/S，空格分隔）；`DATE 06/11/2026`
+    为 DD/MM（TERMS Net 10 自洽验证：06/11+10天=16/11=DUE DATE）；
+    费用行 `ENTRY FEE {报关单号}`；后缀映射：I→CUSTOMS SERVICE、S→DUTY
 
-日期歧义处理：先按 MM/DD 解析，月>12 才回退 DD/MM（Northline 18/10/2026 实测为 DD/MM）。
+日期歧义处理：DATE 与 DUE DATE 同时存在且两种格式都合法时，取
+「due>=date 且间隔 ≤60 天」的解释（Net 10/30 条款自洽）；
+单日期或两格式均满足时维持 MM/DD 优先，月>12 才回退 DD/MM
+（Northline 18/10/2026、清关版式 06/11→16/11 实测为 DD/MM）。
 """
 from __future__ import annotations
 
 import re
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 _CURRENCIES = r"CAD|USD|CNY|EUR|MXN|AUD|GBP|JPY"
 
 _RE_INVOICE_NO = re.compile(
     r"(?i)invoice\s*(?:no\.?|number|#)?\s*[:\-]?\s*((?:[A-Z]+-)?\d[\dA-Z\-]*)")
+# 清关版式：`INVOICE 17900 I`——数字 + 空格 + 单个大写类型字母（I/S）
+_RE_INVOICE_NO_TYPED = re.compile(
+    r"(?i)invoice\s*(?:no\.?|number|#)?\s*[:\-]?\s*(\d+)\s+([A-Z])(?![A-Z])")
+# 发票号类型后缀 → 费用项（用户口径 2026-12-02）
+_SUFFIX_FEE_ITEM = {"I": "CUSTOMS SERVICE", "S": "DUTY"}
 _RE_CURRENCY_BLOCK = re.compile(r"(?i)currency\s*[:\-]?\s*(" + _CURRENCIES + r")")
 _RE_CURRENCY_BEFORE = re.compile(
     r"(?i)(?:balance\s*due|total|grand\s*total|amount\s*due)\s*[:\-]?\s*(" + _CURRENCIES + r")\s*\$?\s*[\d,]+")
@@ -38,6 +50,8 @@ _RE_TOTAL_AMT = re.compile(r"(?i)total[^\d\n]{0,20}(\d[\d,]*\.\d{2})")
 _RE_DOLLAR_AMOUNT = re.compile(r"\$\s*\d[\d,]*\.\d{2}")
 _RE_CA_SIGNAL = re.compile(r"(?i)GST/HST\s*Registration|GST\s*@|HST\s*@|\bCANADA\b")
 _DATE_FORMATS = ("%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y", "%m/%d/%y", "%d/%m/%y")
+_DATE_FORMATS_MMDD = ("%Y-%m-%d", "%m/%d/%Y", "%m/%d/%y")
+_DATE_FORMATS_DDMM = ("%Y-%m-%d", "%d/%m/%Y", "%d/%m/%y")
 
 
 def _parse_date(token: str) -> Optional[str]:
@@ -48,6 +62,35 @@ def _parse_date(token: str) -> Optional[str]:
         except ValueError:
             continue
     return None
+
+
+def _parse_date_pair(issue: str, due: str) -> tuple:
+    """DATE 与 DUE DATE 同在时的整体消歧（2026-12-02 清关版式 06/11→16/11 实踩）。
+
+    两族（MM/DD、DD/MM）都能解释两个日期时，选 due>=date 且间隔 ≤60 天的
+    （Net 10/30 条款自洽）；两族都不自然 → 回退单 token 规则。
+    """
+    def _try(formats):
+        d1 = d2 = None
+        for f in formats:  # 同族格式须同时解释两个日期
+            try:
+                d1 = datetime.strptime(issue, f)
+                d2 = datetime.strptime(due, f)
+                break
+            except ValueError:
+                continue
+        if d1 is None or d2 is None:
+            return None
+        delta = (d2 - d1).days
+        if 0 <= delta <= 60:
+            return d1.strftime("%Y-%m-%d"), d2.strftime("%Y-%m-%d")
+        return None
+
+    for fam in (_DATE_FORMATS_MMDD, _DATE_FORMATS_DDMM):
+        got = _try(fam)
+        if got:
+            return got
+    return _parse_date(issue), _parse_date(due)
 
 
 def date_to_ms(iso: str) -> Optional[int]:
@@ -106,18 +149,38 @@ def parse_invoice_text(text: str) -> Dict[str, str]:
                     break
             break
 
-    m = _RE_INVOICE_NO.search(text)
+    # 发票号：清关版式（数字+类型字母）优先——后缀是发票号一部分，
+    # 且携带费用项映射（I→CUSTOMS SERVICE / S→DUTY）
+    m = _RE_INVOICE_NO_TYPED.search(text)
     if m:
-        info["invoice_no"] = m.group(1).rstrip("-")
-    m = _RE_DUE_DATE.search(text)
-    if m:
-        info["due_date"] = _parse_date(m.group(1)) or ""
-    # 开票日期须排除 DUE DATE（负向后顾），且只认 DATE 关键字后的日期串
-    for m in _RE_ISSUE_DATE.finditer(text):
-        iso = _parse_date(m.group(1))
-        if iso:
-            info["issue_date"] = iso
+        suffix = m.group(2).upper()
+        info["invoice_no"] = f"{m.group(1)} {suffix}"
+        if suffix in _SUFFIX_FEE_ITEM:
+            info["fee_item"] = _SUFFIX_FEE_ITEM[suffix]
+    else:
+        m = _RE_INVOICE_NO.search(text)
+        if m:
+            info["invoice_no"] = m.group(1).rstrip("-")
+
+    m_due = _RE_DUE_DATE.search(text)
+    issue_raw = ""
+    for m in _RE_ISSUE_DATE.finditer(text):  # 开票日期须排除 DUE DATE（负向后顾）
+        issue_raw = m.group(1)
+        if _parse_date(issue_raw):
             break
+        issue_raw = ""
+    if m_due and issue_raw:
+        # 同在 → 间隔消歧（清关版式 06/11→16/11 DD/MM 实测）
+        issue_iso, due_iso = _parse_date_pair(issue_raw, m_due.group(1))
+        if issue_iso:
+            info["issue_date"] = issue_iso
+        if due_iso:
+            info["due_date"] = due_iso
+    else:
+        if m_due:
+            info["due_date"] = _parse_date(m_due.group(1)) or ""
+        if issue_raw:
+            info["issue_date"] = _parse_date(issue_raw) or ""
     m = (_RE_CURRENCY_BLOCK.search(text) or _RE_CURRENCY_BEFORE.search(text)
          or _RE_CURRENCY_AFTER.search(text))
     if m:
@@ -141,3 +204,34 @@ def extract_invoice_info(content: bytes) -> Dict[str, str]:
     except Exception:
         return {}
     return parse_invoice_text(text)
+
+
+def _info_score(info: Dict[str, str]) -> int:
+    """附件解析质量打分：择优依据（2026-12-02 实踩：报关发票在前、真发票在后的附件组合）。
+
+    同封邮件可能挂多份 PDF（真发票 + 报关单/箱单扫描件等），取分最高者：
+    - 3 分：发票号+金额+服务商三全，且 vendor 不是「Invoice …」形状的误抓
+      （SAP 报关发票首行是 "Invoice no. X"，vendor 会抓成这句话）
+    - 2 分：金额+干净 vendor（无发票号的版式）
+    - 1 分：任何非空结果（凑合用）
+    """
+    if not info:
+        return 0
+    vendor = (info.get("vendor") or "").strip()
+    vendor_clean = vendor and not vendor.lower().startswith("invoice")
+    if info.get("invoice_no") and info.get("amount") and vendor_clean:
+        return 3
+    if info.get("amount") and vendor_clean:
+        return 2
+    return 1
+
+
+def pick_invoice_info(infos: List[Dict[str, str]]) -> Dict[str, str]:
+    """多份 PDF 解析结果择优（同分取先出现者）。空列表返回 {}。"""
+    best: Dict[str, str] = {}
+    best_score = 0
+    for info in infos:
+        score = _info_score(info)
+        if score > best_score:
+            best, best_score = info, score
+    return best

@@ -15,7 +15,7 @@ from typing import Any, Callable, Dict, List, Optional
 from .config import (
     Config, FIELD_TYPE_ATTACHMENT, FIELD_TYPE_DATETIME, FIELD_TYPE_NUMBER, FIELD_TYPE_TEXT,
 )
-from .invoice import date_to_ms, extract_invoice_info
+from .invoice import date_to_ms, extract_invoice_info, pick_invoice_info
 from .lark_client import LarkClient, LarkError, safe_filename
 from .parser import allocate, body_text, is_confirm, parse_confirm_email, parse_tk_rows
 from .state import SyncState
@@ -261,7 +261,7 @@ class MailSyncService:
         if not candidates:
             att_errors.append("同名邮件无附件")
         tokens: List[str] = []
-        invoice_info: Dict[str, str] = {}
+        infos: List[Dict[str, str]] = []
         if not self.dry_run:
             for cand in candidates:
                 urls = self.client.attachment_download_urls(
@@ -274,19 +274,24 @@ class MailSyncService:
                     content = self.client.download_file(url, self.cfg.attachment_max_bytes)
                     tokens.append(self.client.upload_attachment(cand["filename"], content))
                     stats.attachments_uploaded += 1
-                    if not invoice_info:  # 用首个 PDF 识别发票字段
-                        invoice_info = extract_invoice_info(content)
+                    info = extract_invoice_info(content)
+                    if info:  # 全部 PDF 都解析，末尾择优（2026-12-02）
+                        infos.append(info)
                 except LarkError as e:
                     att_errors.append(f"附件 {cand['filename']} 失败: {e}")
+        invoice_info = pick_invoice_info(infos)
         errors = parsed.errors + att_errors
 
-        # 发票金额：邮件正文优先，缺失时回退发票 PDF（Balance Due/Total）
-        amount = parsed.amount
-        if amount is None and invoice_info.get("amount"):
+        # 发票金额：附件 PDF 优先（发票=供应商权威凭证，2026-12-02 用户拍板
+        # 优先级翻转；转发人正文引用可能不全/口径不一），缺失时回退邮件正文
+        amount = None
+        if invoice_info.get("amount"):
             try:
                 amount = float(str(invoice_info["amount"]).replace(",", ""))
             except ValueError:
                 pass
+        if amount is None:
+            amount = parsed.amount
         if amount is not None:
             errors = [e for e in errors if e != "未识别发票金额"]
 
@@ -323,6 +328,9 @@ class MailSyncService:
             shared[cfg.field_our_company] = invoice_info["our_company"]
         if invoice_info.get("currency"):
             shared[cfg.field_currency] = invoice_info["currency"]
+        # 费用项（清关版式：发票号后缀 I→CUSTOMS SERVICE / S→DUTY，2026-12-02）
+        if invoice_info.get("fee_item"):
+            shared[cfg.field_fee_item] = invoice_info["fee_item"]
         # 发票名称与「发票」列附件文件名统一；发票号单独一列从 PDF 识别
         if candidates:
             shared[cfg.field_invoice_name] = candidates[0]["filename"]
