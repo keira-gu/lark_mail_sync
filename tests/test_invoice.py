@@ -306,3 +306,93 @@ def test_cb_amount_only_when_no_keyword_amount():
     """正文里若真有 Total <金额> 行，币种尾行绝不抢（elif 语义）。"""
     text = CB_TEXT.replace("Total\n", "Total 999.99\n")
     assert parse_invoice_text(text)["amount"] == "999.99"
+
+
+# ---- STARCO 海运发票版式（2026-12-04 实踩）----
+# 文本特征：`INV. NO INV. DATE` 表头行、`PLEASE PAY THIS AMOUNT` 关键词行、
+# 金额与币种码远距分离（USD 单独成行，与 3899.31 隔多行）。
+STARCO_TEXT = """INV. NO INV. DATE
+TERMS DUE DATE
+30 12/11/2026
+11/11/2026INV52512
+INVOICE
+4700 1 MAIN ST, ANYTOWN, CA 90000
+ TEL: 555-000-0000 FAX: OCEAN
+ACME GLOBAL LLC
+TESTU0000001ACME INTERNATIONAL INC.
+123 MAIN ST, ANYTOWN ON A1A 1A1
+ATTN: SUNNY
+BILL TO LOT NO. MASTER B/L NO.
+EO26110139
+CONTAINER NO.
+TESTU0000001
+THANK YOU FOR YOUR BUSINESS
+TOTAL DUE
+PAID AMOUNT
+PLEASE PAY THIS AMOUNT
+MEMO ：
+Payable via CargoSprint / PayCargo            Zelle: pay@acme.example
+BANK INFORMATION
+Beneficial Name: Acme Global LLC
+Bank: Bank of America
+Account Number: 000000000000              Account Type: Saving account
+Routing Number: 121000358                    Routing Number: 026009593 (wires)Wire Transfer
+SWIFT Code (also known as Bank Identifier Code (or BIC)): BOFAUS3N
+REMARK ：
+0.00
+3899.31
+3899.31
+Operation Person:
+USD
+USD
+USD
+DESCRIPTION OF CHARGE RATEQTY AMOUNT
+85.001.000ENTRY FEE 85.000
+3814.311.000DUTY 3814.310"""
+
+
+def test_starco_currency_distant_fallback():
+    """STARCO 版式：币种码与金额远距分离 → 全文唯一币种码兜底=USD；
+    PLEASE PAY THIS AMOUNT 关键词行取金额。"""
+    info = parse_invoice_text(STARCO_TEXT)
+    assert info["amount"] == "3899.31"
+    assert info["currency"] == "USD"
+    # 不受既有版式影响（回归）
+    assert parse_invoice_text(ABC_TEXT)["currency"] == "CAD"
+    assert parse_invoice_text(BLUEGATE_TEXT)["currency"] == "CAD"
+
+
+def test_starco_fallback_requires_unique_currency():
+    """两种币种码同时出现（对比/换汇说明）→ 不猜，币种留空。"""
+    text = STARCO_TEXT.replace("USD\nUSD\nUSD", "USD\nUSD\nCAD")
+    info = parse_invoice_text(text)
+    assert "currency" not in info or info.get("currency") != "CAD"
+
+
+def test_cb_layout_invoice_to_our_company():
+    """Canadian Boys 版式：我司标签是 Invoice To（非 BILL TO）——下一行=我司。"""
+    info = parse_invoice_text(CB_TEXT)
+    assert info["our_company"] == "Flow-X International Canada Inc."
+    # 回归：BILL TO 版式不受影响
+    assert parse_invoice_text(ABC_TEXT)["our_company"] == "Acme International Inc."
+
+
+def test_tql_bill_to_midline_our_company():
+    """TQL 版式：`Bill To:` 标签被 pypdf 拼到行程行尾部——行中标签也认。"""
+    text = """REMIT PAYMENT TO:
+PO BOX 634558
+CINCINNATI, OH 45263-4558
+Invoice 39020661
+Date 11/17/2026
+PICKUPS
+ANYTOWN CARRIER (ANYTOWN, CA) (11/02/2026)
+DROPS
+ANYTOWN TRADING INC (ANYTOWN, AB) (11/06/2026)Bill To:
+ACME INTERNATIONAL CANADA INC
+123 MAIN ST
+ANYTOWN, A1A 1A1
+TOTAL DUE USD 5,100.00"""
+    info = parse_invoice_text(text)
+    assert info["our_company"] == "ACME INTERNATIONAL CANADA INC"
+    assert info["invoice_no"] == "39020661"
+    assert info["amount"] == "5,100.00"

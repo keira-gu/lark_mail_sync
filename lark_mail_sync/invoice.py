@@ -35,7 +35,11 @@ _RE_INVOICE_NO_TYPED = re.compile(
 _SUFFIX_FEE_ITEM = {"I": "CUSTOMS SERVICE", "S": "DUTY"}
 _RE_CURRENCY_BLOCK = re.compile(r"(?i)currency\s*[:\-]?\s*(" + _CURRENCIES + r")")
 _RE_CURRENCY_BEFORE = re.compile(
-    r"(?i)(?:balance\s*due|total|grand\s*total|amount\s*due)\s*[:\-]?\s*(" + _CURRENCIES + r")\s*\$?\s*[\d,]+")
+    r"(?i)(?:balance\s*due|total|grand\s*total|amount\s*due|please\s*pay\s*this\s*amount)\s*[:\-]?\s*(" + _CURRENCIES + r")\s*\$?\s*[\d,]+")
+# STARCO 海运发票版式（2026-12-04 实踩）：金额块与币种码远距分离——
+# `TOTAL DUE … 3899.31 … USD`（币种单独成行，跨多行远离金额）。
+# 兜底：全文只有一种币种码出现≥2 次且存在金额行时，取该币种。
+_RE_CURRENCY_ONLY = re.compile(r"(?i)\b(" + _CURRENCIES + r")\b")
 _RE_CURRENCY_AFTER = re.compile(
     r"(?i)\$?\s*\d[\d,]*\.\d{2}\s*(" + _CURRENCIES + r")")
 _RE_DUE_DATE = re.compile(
@@ -45,6 +49,24 @@ _RE_ISSUE_DATE = re.compile(
     r"(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4})")
 _RE_BALANCE = re.compile(r"(?i)balance\s*due[^\d\n]{0,20}(\d[\d,]*\.\d{2})")
 _RE_TOTAL_AMT = re.compile(r"(?i)total[^\d\n]{0,20}(\d[\d,]*\.\d{2})")
+# STARCO 版式金额：标签行（TOTAL DUE/PLEASE PAY THIS AMOUNT）与金额块远距分离
+# （中间隔银行信息）。锚定 REMARK 行——金额紧跟其后（REMARK：\n0.00\n3899.31\n3899.31）。
+# 用行级逻辑而非单条正则（\s* 回溯在多行块上行为诡异，实测二分定位无果）。
+_MONEY_LINE = re.compile(r"^\s*([1-9]\d{0,2}(?:,\d{3})*|[1-9]\d*)\.\d{2}\s*$")
+# 整段（含小数）捕获版：REMARK 后金额行取完整 "3899.31" 形态
+_MONEY_LINE_FULL = re.compile(r"^\s*([1-9]\d{0,2}(?:,\d{3})*\.\d{2}|[1-9]\d*\.\d{2})\s*$")
+
+
+def _remark_amount(text: str) -> Optional[str]:
+    lines = text.splitlines()
+    for i, ln in enumerate(lines):
+        if re.match(r"(?i)^\s*remark\s*[:：]?\s*$", ln.strip() + " "):
+            for j in range(i + 1, min(i + 4, len(lines))):
+                m = _MONEY_LINE_FULL.match(lines[j])
+                if m:
+                    return m.group(1)
+            break
+    return None
 # Canadian Boys Transport 版式（2026-12-03 表内存量 6 票实测定版）：
 # - 标签与值分行：`Invoice\nDate\n11/21/2026\nInvoice #\n31845`（发票号靠
 #   \s 含 \n 恰好命中现有规则；开票日期单 Date 标签取不到）；
@@ -152,9 +174,12 @@ def parse_invoice_text(text: str) -> Dict[str, str]:
         info["vendor"] = _clean_company(s)
         break
 
-    # 我司名称：BILL TO 行的下一非空行
+    # 我司名称：BILL TO / INVOICE TO 标签的下一非空行。
+    # 行中标签也认（TQL 版式 2026-12-04 实踩：标签被 pypdf 拼到行程行尾部
+    # 「…(CALGARY, AB) (11/09/2026)Bill To:」）；Canadian Boys 是 Invoice To。
     for i, line in enumerate(lines):
-        if re.match(r"(?i)^bill\s*to\b", line.strip()):
+        if re.search(r"(?i)(bill\s*to|invoice\s*to)\s*[:：]?\s*$", line.strip()) \
+                or re.match(r"(?i)^(bill\s*to|invoice\s*to)\b", line.strip()):
             for j in range(i + 1, min(i + 4, len(lines))):
                 s = lines[j].strip()
                 if s:
@@ -215,6 +240,18 @@ def parse_invoice_text(text: str) -> Dict[str, str]:
         m = _RE_CURRENCY_TAIL.search(text)
         if m:
             info["amount"] = m.group(2)
+    if not info.get("amount"):
+        # STARCO 版式：REMARK 行后的非零金额块（0.00 / 总额 / 总额）
+        got = _remark_amount(text)
+        if got:
+            info["amount"] = got
+    if not info.get("currency") and info.get("amount"):
+        # STARCO 版式兜底（须在金额提取后判定）：币种码与金额远距分离——
+        # 全文唯一币种码（≥2 次）即总额币种
+        found = _RE_CURRENCY_ONLY.findall(text)
+        kinds = {x.upper() for x in found}
+        if len(kinds) == 1 and len(found) >= 2:
+            info["currency"] = kinds.pop()
     return {k: v for k, v in info.items() if v}
 
 
