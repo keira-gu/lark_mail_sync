@@ -120,6 +120,14 @@ def cmd_submit(args) -> int:
                 info["memo_ok"], info["memo_note"] = res.memo_ok, res.memo_note
             state.mark(r.key, info)
             state.save()
+            # 提交成功自动勾「是否上传系统」（2026-12-04 用户口径）：应付已成立
+            # 即已录系统，勾选让业务按列筛选待录；备忘录失败不影响勾选（可补传）。
+            # 勾选失败只记日志不回滚——账本已记，GoFreight 应付已成立，下轮可人工补勾。
+            try:
+                memo_ctx.client.bitable_update_record(
+                    r.record_id, {cfg.field_uploaded: True})
+            except LarkError as e:
+                print(f"    !! 勾选「是否上传系统」失败 {r.key}：{e}（应付已成立，人工补勾）")
 
     results = run_batch(todo, vendor_map, gfc, submit=not args.dry, on_result=on_result,
                         vendor_cache=vendor_cache, memo_ctx=memo_ctx)

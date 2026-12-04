@@ -156,7 +156,7 @@ class Config:
             (self.field_invoice_file, FIELD_TYPE_ATTACHMENT, ""),
             (self.field_error, FIELD_TYPE_TEXT, ""),
             (self.field_fee_item, FIELD_TYPE_TEXT, ""),
-            (self.field_uploaded, FIELD_TYPE_CHECKBOX, ""),   # 人工勾选，工具只建列不写值
+            (self.field_uploaded, FIELD_TYPE_CHECKBOX, ""),   # submit 成功自动勾选（2026-12-04）；网页手录的行人工勾
             (self.field_msg_id, FIELD_TYPE_TEXT, ""),
         ]
 
