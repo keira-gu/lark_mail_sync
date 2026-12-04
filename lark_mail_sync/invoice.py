@@ -55,6 +55,14 @@ _RE_TOTAL_AMT = re.compile(r"(?i)total[^\d\n]{0,20}(\d[\d,]*\.\d{2})")
 _MONEY_LINE = re.compile(r"^\s*([1-9]\d{0,2}(?:,\d{3})*|[1-9]\d*)\.\d{2}\s*$")
 # 整段（含小数）捕获版：REMARK 后金额行取完整 "3899.31" 形态
 _MONEY_LINE_FULL = re.compile(r"^\s*([1-9]\d{0,2}(?:,\d{3})*\.\d{2}|[1-9]\d*\.\d{2})\s*$")
+# 税行（2026-12-04 用户口径：多维表新增 税名/税额/不含税金额，GoFreight 录两行）。
+# 真票两种形态：正文行 `GST @ 5% 3.75` 与 TAX SUMMARY 块 `RATE TAX NET` 下
+# `GST @ 5% 3.75 75.00`（第 2 个金额是 NET）——一律取税率后首个金额=税额；
+# 正文与汇总块重复出现按 (税名, 税率) 去重取首个，多种税并存则相加。
+# 注册号行 `GST/HST No. 848688115` / `GST/HST Registration No.: …` 无 x% 不命中。
+_RE_TAX_LINE = re.compile(
+    r"(?i)\b(GST|HST|PST|QST|RST|VAT|SALES\s*TAX)"
+    r"\s*[@(]?\s*(\d+(?:\.\d+)?)\s*%\s*\)?\s*([\d,]+\.\d{2})")
 
 
 def _remark_amount(text: str) -> Optional[str]:
@@ -252,6 +260,22 @@ def parse_invoice_text(text: str) -> Dict[str, str]:
         kinds = {x.upper() for x in found}
         if len(kinds) == 1 and len(found) >= 2:
             info["currency"] = kinds.pop()
+
+    # 税名/税额：零税率（GST @ 0% 0.00）与识别噪声在 sync 侧按
+    # 「0 < 税额 < 发票金额」兜底校验，这里只报事实；多税种相加
+    taxes: Dict[str, str] = {}   # "GST 5%" → 首次出现的税额（正文/汇总重复去重）
+    tax_order: List[str] = []
+    for m in _RE_TAX_LINE.finditer(text):
+        name = re.sub(r"\s+", " ", m.group(1)).upper()
+        label = f"{name} {m.group(2)}%"
+        if label not in taxes:
+            taxes[label] = m.group(3)
+            tax_order.append(label)
+    if taxes:
+        total_tax = round(sum(float(v.replace(",", "")) for v in taxes.values()), 2)
+        if total_tax > 0:
+            info["tax_name"] = "+".join(tax_order)
+            info["tax_amount"] = f"{total_tax:.2f}"
     return {k: v for k, v in info.items() if v}
 
 

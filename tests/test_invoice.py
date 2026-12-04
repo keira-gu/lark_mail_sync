@@ -396,3 +396,60 @@ TOTAL DUE USD 5,100.00"""
     assert info["our_company"] == "ACME INTERNATIONAL CANADA INC"
     assert info["invoice_no"] == "39020661"
     assert info["amount"] == "5,100.00"
+
+
+# ---- 税名/税额识别（2026-12-04 用户口径：多维表三列 + GoFreight 录两行）----
+def test_typed_invoice_tax_extraction():
+    """清关版式：正文行 `GST @ 5% 3.75` 与 TAX SUMMARY 块 `GST @ 5% 3.75 75.00`
+    重复出现——(税名, 税率) 去重取首个，税额不翻倍。"""
+    info = parse_invoice_text(TYPED_I_TEXT)
+    assert info["tax_name"] == "GST 5%"
+    assert info["tax_amount"] == "3.75"
+    assert info["amount"] == "78.75"          # 总额照旧
+
+
+def test_zero_rated_tax_not_recorded():
+    """零税率 `GST @ 0% 0.00`（QuickBooks 两页版式）= 无税，不写税字段。"""
+    info = parse_invoice_text(QUICKBOOKS_TEXT)
+    assert "tax_name" not in info and "tax_amount" not in info
+
+
+def test_registration_number_not_mistaken_as_tax():
+    """注册号行 `GST/HST No. 848688115`（无 x%）绝不误抓成税额。"""
+    info = parse_invoice_text(CB_TEXT)
+    assert "tax_name" not in info and "tax_amount" not in info
+    info2 = parse_invoice_text(TYPED_S_TEXT)  # 只有 GST/HST Registration No.
+    assert "tax_name" not in info2 and "tax_amount" not in info2
+
+
+def test_tax_summary_block_first_amount_is_tax():
+    """TAX SUMMARY 行 `GST @ 5% 3.75 75.00`：取税率后首个金额=税额（第 2 个是 NET）。"""
+    text = ("Acme Logistics\nBILL TO\nAcme International Inc.\nINVOICE 30001\n"
+            "DATE 2026-12-01\nSUBTOTAL 1,200.00\nTOTAL 1,266.00\n"
+            "BALANCE DUE CAD 1,266.00\nTAX SUMMARY\nRATE TAX NET\n"
+            "GST @ 5% 66.00 1,200.00")
+    info = parse_invoice_text(text)
+    assert info["tax_name"] == "GST 5%"
+    assert info["tax_amount"] == "66.00"      # 不是 1,200.00（NET 列）
+
+
+def test_multi_tax_kinds_summed():
+    """多种税并存（GST+QST）：金额相加，税名用 + 连接。"""
+    text = ("Acme Logistics\nBILL TO\nAcme International Inc.\nINVOICE 30002\n"
+            "DATE 2026-12-01\nSUBTOTAL 75.00\nGST @ 5% 3.75\nQST @ 9.975% 7.48\n"
+            "TOTAL 86.23\nBALANCE DUE CAD 86.23\nTAX SUMMARY\nRATE TAX NET\n"
+            "GST @ 5% 3.75 75.00\nQST @ 9.975% 7.48 75.00")
+    info = parse_invoice_text(text)
+    assert info["tax_name"] == "GST 5%+QST 9.975%"
+    assert info["tax_amount"] == "11.23"
+
+
+def test_hst_paren_rate_variant():
+    """变体：`HST (13%) 6.40` / `HST@13% 6.40` 也认。"""
+    for rate in ("HST (13%) 6.40", "HST@13% 6.40", "HST 13% 6.40"):
+        text = (f"Acme Logistics\nBILL TO\nAcme International Inc.\n"
+                f"INVOICE 30003\nDATE 2026-12-01\nSUBTOTAL 49.23\n"
+                f"{rate}\nTOTAL 55.63\nBALANCE DUE CAD 55.63")
+        info = parse_invoice_text(text)
+        assert info["tax_name"] == "HST 13%", rate
+        assert info["tax_amount"] == "6.40", rate

@@ -142,6 +142,9 @@ class FakeCfg:
     field_error = "异常报错"
     field_subject = "邮件主题"
     field_invoice_file = "发票"
+    field_tax_name = "税名"
+    field_tax_amount = "税额"
+    field_net_amount = "不含税金额"
 
 
 def test_rows_from_bitable_shapes():
@@ -190,3 +193,88 @@ def test_state_corrupt_file_recovers(tmp_path):
     s.mark("a|b", {})
     s.save()
     assert ApState(str(p)).is_submitted("a|b")
+
+
+# ---------- 税额拆分（2026-12-04 用户口径：税额>0 → GoFreight 录两行费用） ----------
+
+def test_rows_from_bitable_reads_tax_columns():
+    recs = [{"record_id": "r", "fields": {
+        "发票号": "17900 I", "TK号": "TK-20990011", "摊分金额": "78.75",
+        "税名": [{"text": "GST 5%"}], "税额": "3.75", "不含税金额": "75.00"}}]
+    r = rows_from_bitable(FakeClient(recs), FakeCfg())[0]
+    assert (r.tax_name, r.tax_amount, r.net_amount) == ("GST 5%", 3.75, 75.00)
+
+
+def test_rows_from_bitable_tax_columns_optional():
+    recs = [{"record_id": "r", "fields": {
+        "发票号": "1001", "TK号": "TK-1", "摊分金额": "15.42"}}]
+    r = rows_from_bitable(FakeClient(recs), FakeCfg())[0]
+    assert r.tax_name == "" and r.tax_amount == 0.0 and r.net_amount == 0.0
+
+
+def test_taxed_row_into_todo_when_identity_holds():
+    r = row(amount=78.75, tax_name="GST 5%", tax_amount=3.75, net_amount=75.0)
+    todo, skipped = build_plan([r], set())
+    assert len(todo) == 1 and not skipped
+
+
+def test_skip_tax_identity_mismatch():
+    r = row(amount=78.75, tax_name="GST 5%", tax_amount=3.75, net_amount=70.0)
+    _, skipped = build_plan([r], set())
+    assert "≠摊分金额" in skipped[0][1]
+
+
+def test_skip_negative_net_amount():
+    r = row(amount=10.0, tax_amount=12.0, net_amount=-2.0)
+    _, skipped = build_plan([r], set())
+    assert "不含税金额为负" in skipped[0][1]
+
+
+def test_identity_tolerates_one_cent():
+    # 0.01 内（浮点/表内四舍五入残留）不拦：78.75 vs 75.01+3.75=78.76
+    r = row(amount=78.75, tax_amount=3.75, net_amount=75.01)
+    todo, _ = build_plan([r], set())
+    assert len(todo) == 1
+
+
+# ---------- fee_lines / parse_fee_code（submit.py 纯逻辑：费用行清单） ----------
+
+def _gf_cfg():
+    from gofreight_ap.submit import GfConfig
+    return GfConfig(base_url="https://gf.test", user="u", password="p",
+                    fee_code="FF01", tax_fee_code="TT01", tax_fee_name="TEST DUTY")
+
+
+def test_parse_fee_code_forms():
+    from gofreight_ap.submit import parse_fee_code
+    assert parse_fee_code("TT01: TEST DUTY") == ("TT01", "TEST DUTY")
+    assert parse_fee_code("TT01：TEST DUTY") == ("TT01", "TEST DUTY")   # 全角冒号
+    assert parse_fee_code("TT01") == ("TT01", "")
+    assert parse_fee_code("  TT01 :  X  ") == ("TT01", "X")
+    assert parse_fee_code("") == ("", "")
+
+
+def test_fee_lines_single_row_without_tax():
+    from gofreight_ap.submit import fee_lines
+    assert fee_lines(row(), _gf_cfg()) == [(15.42, "FF01", "")]
+
+
+def test_fee_lines_split_when_taxed():
+    from gofreight_ap.submit import fee_lines
+    r = row(amount=78.75, tax_name="GST 5%", tax_amount=3.75, net_amount=75.0)
+    # 两行各用各的费用代码；税额行带费用名称（→「费用描述」列）
+    assert fee_lines(r, _gf_cfg()) == [(75.0, "FF01", ""), (3.75, "TT01", "TEST DUTY")]
+
+
+def test_fee_lines_drops_nonpositive_parts():
+    from gofreight_ap.submit import fee_lines
+    r = row(amount=15.42, tax_amount=15.42, net_amount=0.0)
+    assert fee_lines(r, _gf_cfg()) == [(15.42, "TT01", "TEST DUTY")]  # 不含税 0 → 只录税行
+
+
+def test_fee_lines_tax_row_without_name_still_splits():
+    from gofreight_ap.submit import GfConfig, fee_lines
+    cfg = GfConfig(base_url="https://gf.test", user="u", password="p",
+                   fee_code="FF01", tax_fee_code="TT01")   # 只配代码没配名称
+    r = row(amount=78.75, tax_amount=3.75, net_amount=75.0)
+    assert fee_lines(r, cfg) == [(75.0, "FF01", ""), (3.75, "TT01", "")]

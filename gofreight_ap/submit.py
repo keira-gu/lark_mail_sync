@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 from .plan import ApRow
 from .vendors import VendorCache, derive_search_terms, match_vendor, parse_candidate
@@ -28,9 +28,25 @@ class GfConfig:
     user: str
     password: str
     fee_code: str = ""   # 必填：来自 .env GOFREIGHT_FEE_CODE（口径值由管理员发）
+    # 带税行「税额」行的专用费用代码（GOFREIGHT_TAX_FEE_CODE，用户口径 2026-12-04）；
+    # tax_fee_name=冒号后的费用名称 → 校验/补填「费用描述」列（空=不校验）
+    tax_fee_code: str = ""
+    tax_fee_name: str = ""
     shot_dir: str = "runtime-outputs/gofreight"
     browser_state: str = "runtime-outputs/gofreight/state.json"
     headless: bool = True
+
+
+def parse_fee_code(raw: str) -> Tuple[str, str]:
+    """GOFREIGHT_TAX_FEE_CODE 值 → (代码, 名称)。
+
+    支持两种写法：`代码: 名称`（名称=费用描述要显示的费用名称，如管理员发的
+    下拉原文）或纯代码。全角冒号也认。"""
+    raw = (raw or "").strip().replace("：", ":")
+    if ":" in raw:
+        code, _, name = raw.partition(":")
+        return code.strip(), name.strip()
+    return raw, ""
 
 
 @dataclass
@@ -63,6 +79,21 @@ def _shot(page, cfg: GfConfig, name: str) -> str:
 def _die(page, cfg: GfConfig, step: str, msg: str = "") -> None:
     _shot(page, cfg, f"FAIL_{step}")
     raise GoFreightStepError(step, msg)
+
+
+def fee_lines(row: ApRow, cfg: GfConfig) -> List[Tuple[float, str, str]]:
+    """费用行清单 [(金额, 费用代码, 费用名称)]（用户口径 2026-12-04）：
+
+    - 无税：[(摊分金额, GOFREIGHT_FEE_CODE, "")]（原行为）
+    - 带税（税额>0）：两行——不含税金额 ×GOFREIGHT_FEE_CODE、
+      税额 ×GOFREIGHT_TAX_FEE_CODE（费用描述=费用名称）
+    金额 ≤0 的部分跳过（某侧为 0 时少录一行，避免 0 价费用行过不了校验）。"""
+    if row.tax_amount > 0:
+        parts = [(row.net_amount, cfg.fee_code, ""),
+                 (row.tax_amount, cfg.tax_fee_code, cfg.tax_fee_name)]
+    else:
+        parts = [(row.amount, cfg.fee_code, "")]
+    return [(round(a, 2), code, name) for a, code, name in parts if a > 0]
 
 
 def _launch(pw):
@@ -146,6 +177,113 @@ def _auto_resolve_vendor(page, row: ApRow, cfg: GfConfig, prefix: str,
     raise AssertionError  # _die 必抛，这里仅为类型收尾
 
 
+def _add_grid_row(page, cfg: GfConfig, prefix: str, rows, n: int) -> None:
+    """确保费用网格至少有 n+1 行：绿+ / 空态文字（仅首行）/ JS 点击 三保险。"""
+    for attempt in range(3):
+        if rows.count() > n:
+            return
+        if attempt == 1 and n == 0:
+            empty_td = page.locator("invoice-entry-freight-ap .col-empty")
+            if empty_td.count():
+                empty_td.first.click()
+            else:
+                page.locator("invoice-entry-freight-ap button.btn.green").first.click()
+        elif attempt == 2:
+            page.evaluate(
+                "() => { document.querySelector('invoice-entry-freight-ap button.btn.green').click(); }")
+        else:
+            page.locator("invoice-entry-freight-ap button.btn.green").first.click()
+        page.wait_for_timeout(2500)
+    if not rows.count() > n:
+        _die(page, cfg, f"{prefix}_add_row", f"三次尝试加第 {n + 1} 条费用行均失败")
+
+
+def _fill_fee_row(page, cfg: GfConfig, prefix: str, r, n: int, idx: Dict[str, int],
+                  fee_code: str, fee_name: str, currency: str, amount: float) -> None:
+    """填第 n 条费用行：费用代码 → 费用描述 → 币种 → 数量 1 × 单价=amount，逐格验证。
+
+    带税发票 n=0/1 分别是不含税行（GOFREIGHT_FEE_CODE）与税额行
+    （GOFREIGHT_TAX_FEE_CODE，费用描述=费用名称，用户口径 2026-12-04）。
+    截图命名：首行保持旧名（_02_fee/_03_row），第 2 行起带序号（_02_fee2/_03_row2）。"""
+    tag = "" if n == 0 else f"{n + 1}"
+    r.locator(".ui-grid-cell").nth(idx["fee"]).click()
+    page.wait_for_timeout(1000)
+    page.keyboard.type(fee_code, delay=50)
+    page.wait_for_timeout(2200)
+    # 候选挂在 body 层（ui-select appendToBody），全局找
+    hit = page.locator(f".ui-select-choices-row:has-text('{fee_code}'), "
+                       f".ui-select-highlight:has-text('{fee_code}')")
+    if not hit.count():
+        _die(page, cfg, f"{prefix}_fee_pick{tag}", f"费用代码 {fee_code} 无候选")
+    hit.first.click()
+    page.wait_for_timeout(1000)
+    fee_txt = r.locator(".ui-grid-cell").nth(idx["fee"]).inner_text().strip()
+    if fee_code not in fee_txt.upper():
+        _die(page, cfg, f"{prefix}_fee_check{tag}", f"费用代码格={fee_txt!r}")
+    _shot(page, cfg, f"{prefix}_02_fee{tag}")
+
+    # 费用描述（2026-12-04 用户口径：税额行费用描述=费用名称）。选码后系统自动
+    # 带出费用名称（实测截图证实：费用代码格显示「代码: 名称」，描述列同步带出）；空/对不上时
+    # 手工补填并回读验证。fee_name 为空（无税行/管理员只配了代码）则不动这列。
+    if fee_name and idx.get("desc", -1) >= 0:
+        page.wait_for_timeout(600)
+        desc_cell = r.locator(".ui-grid-cell").nth(idx["desc"])
+        desc_txt = desc_cell.inner_text().strip()
+        if fee_name.upper() not in desc_txt.upper():
+            desc_cell.click()
+            page.wait_for_timeout(600)
+            page.keyboard.press("Control+a")
+            page.keyboard.type(fee_name, delay=40)
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(800)
+            desc_txt = desc_cell.inner_text().strip()
+            if fee_name.upper() not in desc_txt.upper():
+                _die(page, cfg, f"{prefix}_desc{tag}",
+                     f"费用描述格={desc_txt!r} 期望含 {fee_name!r}")
+
+    # 币种（行内原生 select；选项序号按行定位）
+    r.locator(".ui-grid-cell").nth(idx["cur"]).click()
+    page.wait_for_timeout(800)
+    j = page.evaluate(
+        """(args) => {
+            const rows = document.querySelectorAll('invoice-entry-freight-ap .ui-grid-row');
+            const row = rows[args.n];
+            if (!row) return -1;
+            const sels = [...row.querySelectorAll('select')];
+            for (let i = 0; i < sels.length; i++) {
+                if ([...sels[i].options].some(o => o.text.trim() === args.cur)) return i;
+            }
+            return -1;
+        }""", {"n": n, "cur": currency})
+    if j < 0:
+        _die(page, cfg, f"{prefix}_currency{tag}", f"行内无 {currency} 币种选项")
+    r.locator("select").nth(j).select_option(label=currency)
+    page.wait_for_timeout(600)
+
+    # 数量 1 × 单价 = 金额（口径：金额自动算）
+    price = f"{amount:.2f}"
+    r.locator(".ui-grid-cell").nth(idx["qty"]).click()
+    page.wait_for_timeout(600)
+    page.keyboard.press("Control+a")
+    page.keyboard.type("1", delay=40)
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(600)
+    r.locator(".ui-grid-cell").nth(idx["price"]).click()
+    page.wait_for_timeout(600)
+    page.keyboard.press("Control+a")
+    page.keyboard.type(price, delay=40)
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(1000)
+    amt_txt = r.locator(".ui-grid-cell").nth(idx["amt"]).inner_text().strip()
+    try:
+        amt_val = float(amt_txt.replace(",", ""))
+    except ValueError:
+        _die(page, cfg, f"{prefix}_amt{tag}", f"金额格读不出数字：{amt_txt!r}")
+    if abs(amt_val - amount) > 0.005:   # 整数金额格显示 260 而非 260.00，按数值比
+        _die(page, cfg, f"{prefix}_amt{tag}", f"金额格={amt_txt!r} 期望 {price}")
+    _shot(page, cfg, f"{prefix}_03_row{tag}")
+
+
 def submit_one(page, row: ApRow, vendor: Optional[Dict[str, str]], cfg: GfConfig,
                prefix: str, submit: bool = True,
                vendor_cache: Optional[VendorCache] = None) -> str:
@@ -153,7 +291,10 @@ def submit_one(page, row: ApRow, vendor: Optional[Dict[str, str]], cfg: GfConfig
 
     vendor=None 时在供应商下拉自动解析编码（唯一候选且名称吻合才采用并缓存，
     失败转人工——录错供应商=挂错账，绝不瞎选）。
-    日期口径：发布日期=发票日期=开票日期；到期=发票DUE date。"""
+    日期口径：发布日期=发票日期=开票日期；到期=发票DUE date。
+    费用行口径：数量 1 × 单价；带税（税额>0）录两行——不含税金额 ×
+    GOFREIGHT_FEE_CODE、税额 ×GOFREIGHT_TAX_FEE_CODE（费用描述=费用名称，
+    2026-12-04 用户口径）。"""
     mmdd = lambda d: d.strftime("%m-%d-%Y")  # noqa: E731 — 表单格式 MM-DD-YYYY
     url = (f"{cfg.base_url}/accounting/invoice/entry?mbl={row.tk}&type=B"
            f"&next=/truck/shipment/accounting/{row.tk}")
@@ -209,28 +350,13 @@ def submit_one(page, row: ApRow, vendor: Optional[Dict[str, str]], cfg: GfConfig
         _die(page, cfg, f"{prefix}_inv_no", f"填入={inv.first.input_value()!r}")
     _shot(page, cfg, f"{prefix}_01_header")
 
-    # 费用行（ui-grid；绿+ / 空态文字 双保险加行）
+    # 费用行（ui-grid）：无税 1 行（摊分金额 ×GOFREIGHT_FEE_CODE）；带税 2 行
+    # （不含税金额 ×GOFREIGHT_FEE_CODE + 税额 ×GOFREIGHT_TAX_FEE_CODE，
+    # 税额行费用描述=费用名称，用户口径 2026-12-04）
     area = page.locator("invoice-entry-freight-ap").first
     area.scroll_into_view_if_needed()
     page.wait_for_timeout(600)
     rows = page.locator("invoice-entry-freight-ap .ui-grid-row")
-    for attempt in range(3):
-        if rows.count():
-            break
-        if attempt == 0:
-            page.locator("invoice-entry-freight-ap button.btn.green").first.click()
-        elif attempt == 1:
-            empty_td = page.locator("invoice-entry-freight-ap .col-empty")
-            if empty_td.count():
-                empty_td.first.click()
-            else:
-                page.locator("invoice-entry-freight-ap button.btn.green").first.click()
-        else:
-            page.evaluate(
-                "() => { document.querySelector('invoice-entry-freight-ap button.btn.green').click(); }")
-        page.wait_for_timeout(2500)
-    if not rows.count():
-        _die(page, cfg, f"{prefix}_add_row", "三次尝试加费用行均失败")
     cols = page.evaluate(
         """() => {
             const hs = document.querySelectorAll('invoice-entry-freight-ap .ui-grid-header-cell');
@@ -238,70 +364,21 @@ def submit_one(page, row: ApRow, vendor: Optional[Dict[str, str]], cfg: GfConfig
         }""")
     try:
         idx = {"fee": next(i for i, c in enumerate(cols) if "费用代码" in c),
+               # 费用描述列（如「费用描述 英文」）不在所有部署都有 → -1 时跳过描述校验
+               "desc": next((i for i, c in enumerate(cols) if "费用描述" in c), -1),
                "cur": next(i for i, c in enumerate(cols) if "币种" in c),
                "qty": next(i for i, c in enumerate(cols) if "数量" in c),
                "price": next(i for i, c in enumerate(cols) if "单价" in c),
                "amt": next(i for i, c in enumerate(cols) if c.startswith("金额"))}
     except StopIteration:
         _die(page, cfg, f"{prefix}_grid_cols", f"表头列识别失败: {cols}")
-    r0 = rows.first
-    r0.locator(".ui-grid-cell").nth(idx["fee"]).click()
-    page.wait_for_timeout(1000)
-    page.keyboard.type(cfg.fee_code, delay=50)
-    page.wait_for_timeout(2200)
-    # 候选挂在 body 层（ui-select appendToBody），全局找
-    hit = page.locator(f".ui-select-choices-row:has-text('{cfg.fee_code}'), "
-                       f".ui-select-highlight:has-text('{cfg.fee_code}')")
-    if not hit.count():
-        _die(page, cfg, f"{prefix}_fee_pick", f"费用代码 {cfg.fee_code} 无候选")
-    hit.first.click()
-    page.wait_for_timeout(1000)
-    fee_txt = r0.locator(".ui-grid-cell").nth(idx["fee"]).inner_text().strip()
-    if cfg.fee_code not in fee_txt.upper():
-        _die(page, cfg, f"{prefix}_fee_check", f"费用代码格={fee_txt!r}")
-    _shot(page, cfg, f"{prefix}_02_fee")
-
-    # 币种（行内原生 select）
-    r0.locator(".ui-grid-cell").nth(idx["cur"]).click()
-    page.wait_for_timeout(800)
-    target = row.currency
-    j = page.evaluate(
-        """(cur) => {
-            const row = document.querySelector('invoice-entry-freight-ap .ui-grid-row');
-            if (!row) return -1;
-            const sels = [...row.querySelectorAll('select')];
-            for (let i = 0; i < sels.length; i++) {
-                if ([...sels[i].options].some(o => o.text.trim() === cur)) return i;
-            }
-            return -1;
-        }""", target)
-    if j < 0:
-        _die(page, cfg, f"{prefix}_currency", f"行内无 {target} 币种选项")
-    r0.locator("select").nth(j).select_option(label=target)
-    page.wait_for_timeout(600)
-
-    # 数量 1 × 单价 = 摊分金额（口径：金额自动算）
-    price = f"{row.amount:.2f}"
-    r0.locator(".ui-grid-cell").nth(idx["qty"]).click()
-    page.wait_for_timeout(600)
-    page.keyboard.press("Control+a")
-    page.keyboard.type("1", delay=40)
-    page.keyboard.press("Enter")
-    page.wait_for_timeout(600)
-    r0.locator(".ui-grid-cell").nth(idx["price"]).click()
-    page.wait_for_timeout(600)
-    page.keyboard.press("Control+a")
-    page.keyboard.type(price, delay=40)
-    page.keyboard.press("Enter")
-    page.wait_for_timeout(1000)
-    amt_txt = r0.locator(".ui-grid-cell").nth(idx["amt"]).inner_text().strip()
-    try:
-        amt_val = float(amt_txt.replace(",", ""))
-    except ValueError:
-        _die(page, cfg, f"{prefix}_amt", f"金额格读不出数字：{amt_txt!r}")
-    if abs(amt_val - row.amount) > 0.005:   # 整数金额格显示 260 而非 260.00，按数值比
-        _die(page, cfg, f"{prefix}_amt", f"金额格={amt_txt!r} 期望 {price}")
-    _shot(page, cfg, f"{prefix}_03_row")
+    if row.tax_amount > 0 and not cfg.tax_fee_code:
+        _die(page, cfg, f"{prefix}_tax_code",
+             "带税行缺税额费用代码（.env GOFREIGHT_TAX_FEE_CODE），转人工")
+    for n, (amount, fee_code, fee_name) in enumerate(fee_lines(row, cfg)):
+        _add_grid_row(page, cfg, prefix, rows, n)
+        _fill_fee_row(page, cfg, prefix, rows.nth(n), n, idx,
+                      fee_code, fee_name, row.currency, amount)
 
     if not submit:
         return "--dry：只填未提交"

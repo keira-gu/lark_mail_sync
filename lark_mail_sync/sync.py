@@ -332,8 +332,25 @@ class MailSyncService:
         if amount is not None:
             errors = [e for e in errors if e != "未识别发票金额"]
 
+        # 税额（2026-12-04 用户口径）：发票 PDF 识别；须 0 < 税额 < 发票金额
+        # 才算有效，否则视为识别噪声整组忽略（零税率 GST @ 0% / 误抓兜底）
+        tax = None
+        if amount is not None and invoice_info.get("tax_amount"):
+            try:
+                t = round(float(str(invoice_info["tax_amount"]).replace(",", "")), 2)
+            except ValueError:
+                t = None
+            if t is not None and 0 < t < amount:
+                tax = t
+
         rows = allocate(amount, parsed.tk_rows) if amount else \
             [(tk, q, None) for tk, q in parsed.tk_rows]
+
+        # 税额按数量摊到每行（与摊分金额同口径）；不含税=摊分−税额，
+        # 精确恒等：每行 税额+不含税金额=该行摊分金额，两列合计=发票总税额/总不含税
+        tax_allocs: List[float] = []
+        if tax is not None and parsed.tk_rows:
+            tax_allocs = [t for _, _, t in allocate(tax, parsed.tk_rows)]
 
         to_list = m.get("to") or []
         recipient = (to_list[0] or {}).get("mail_address", "") if to_list else ""
@@ -367,6 +384,9 @@ class MailSyncService:
         # 费用项（清关版式：发票号后缀 I→CUSTOMS SERVICE / S→DUTY，2026-12-02）
         if invoice_info.get("fee_item"):
             shared[cfg.field_fee_item] = invoice_info["fee_item"]
+        # 税名（发票级，同税种每行相同；带税但无摊分时也写出便于人工核对）
+        if tax is not None:
+            shared[cfg.field_tax_name] = invoice_info.get("tax_name", "")
         # 发票名称与「发票」列附件文件名统一；发票号单独一列从 PDF 识别
         if candidates:
             shared[cfg.field_invoice_name] = candidates[0]["filename"]
@@ -383,7 +403,7 @@ class MailSyncService:
             if ms:
                 shared[cfg.field_invoice_due] = ms
 
-        for tk, qty, alloc in rows:
+        for i, (tk, qty, alloc) in enumerate(rows):
             fields: Dict[str, Any] = {
                 cfg.field_tk: tk,
                 cfg.field_qty: qty,
@@ -391,10 +411,17 @@ class MailSyncService:
             }
             if alloc is not None:
                 fields[cfg.field_alloc_amount] = alloc
+            if alloc is not None and i < len(tax_allocs):
+                fields[cfg.field_tax_amount] = tax_allocs[i]
+                fields[cfg.field_net_amount] = round(alloc - tax_allocs[i], 2)
             fields.update(shared)
             if self.dry_run:
+                tax_note = (f" net={fields.get(cfg.field_net_amount)} "
+                            f"tax={fields.get(cfg.field_tax_amount)}"
+                            if i < len(tax_allocs) else "")
                 self.log(f"[dry-run] create 「{subject[:40]}」 tk={tk} qty={qty} "
-                         f"alloc={alloc} att={len(candidates)} err={errors or '无'}")
+                         f"alloc={alloc}{tax_note} att={len(candidates)} "
+                         f"err={errors or '无'}")
             else:
                 self.client.bitable_create_record(fields)
                 stats.records_created += 1

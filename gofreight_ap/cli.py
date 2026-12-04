@@ -25,7 +25,7 @@ from lark_mail_sync.config import Config, ConfigError, load_env_file
 from lark_mail_sync.lark_client import LarkClient, LarkError
 
 from .plan import ApState, build_plan, parse_vendor_map, rows_from_bitable
-from .submit import GfConfig, run_batch
+from .submit import GfConfig, parse_fee_code, run_batch
 from .vendors import VendorCache, merged_map
 
 
@@ -54,9 +54,11 @@ def _gather(args) -> tuple:
     vendor_cache = VendorCache(_gf(raw, "GOFREIGHT_VENDOR_CACHE", "data/gofreight_vendors.json"))
     vendor_map = merged_map(parse_vendor_map(_gf(raw, "GOFREIGHT_VENDOR_MAP")), vendor_cache)
     state = ApState(_gf(raw, "GOFREIGHT_STATE_PATH", "data/gofreight_state.json"))
+    tax_fee_code, tax_fee_name = parse_fee_code(_gf(raw, "GOFREIGHT_TAX_FEE_CODE"))
     gfc = GfConfig(
         base_url=base.rstrip("/"), user=user, password=pwd,
         fee_code=fee_code,
+        tax_fee_code=tax_fee_code, tax_fee_name=tax_fee_name,
         shot_dir=_gf(raw, "GOFREIGHT_SHOT_DIR", "runtime-outputs/gofreight"),
         browser_state=_gf(raw, "GOFREIGHT_BROWSER_STATE", "runtime-outputs/gofreight/state.json"),
     )
@@ -72,18 +74,29 @@ def _plan(args) -> int:
     rows = rows_from_bitable(LarkClient(cfg), cfg)
     todo, skipped = build_plan(rows, set(state.entries),
                                due_fallback, invoices, tks)
+    if not gfc.tax_fee_code:   # 缺税额费用代码：带税行绝不盲提交（红线）
+        taxed = [r for r in todo if r.tax_amount > 0]
+        if taxed:
+            skipped += [(r.key, "缺税额费用代码（.env GOFREIGHT_TAX_FEE_CODE），带税行转人工")
+                        for r in taxed]
+            todo = [r for r in todo if r.tax_amount <= 0]
     if args.limit:
         extra = todo[args.limit:]
         skipped += [(r.key, "超出 --limit 本轮不录") for r in extra]
         todo = todo[: args.limit]
 
     print(f"GoFreight 建立应付计划：待录 {len(todo)} 行，跳过 {len(skipped)} 行"
-          f"（费用代码 {gfc.fee_code}，数量 1 × 单价=摊分金额）")
+          f"（数量 1 × 单价；无税 1 行 ×{gfc.fee_code}，带税 2 行："
+          f"不含税 ×{gfc.fee_code} + 税额 ×{gfc.tax_fee_code or '未配'}}）")
     for i, r in enumerate(todo, 1):
         v = vendor_map.get(r.vendor)
         dest = v["code"] if v else "自动解析"
+        amt = f"{r.amount:.2f}"
+        if r.tax_amount > 0:   # 带税拆两行（各自费用代码，2026-12-04）
+            amt += (f"（不含税 {r.net_amount:.2f} ×{gfc.fee_code}"
+                    f" + {r.tax_name or '税'} {r.tax_amount:.2f} ×{gfc.tax_fee_code}）")
         print(f"  {i:2d}) 发票{r.invoice_no} | {r.tk} | {r.vendor}→{dest} "
-              f"| {r.amount:.2f} {r.currency} | 开票{r.invoice_date:%Y-%m-%d} "
+              f"| {amt} {r.currency} | 开票{r.invoice_date:%Y-%m-%d} "
               f"到期{r.due_date:%Y-%m-%d}")
     for key, why in skipped:
         print(f"   - {key} ：{why}")
@@ -116,6 +129,9 @@ def cmd_submit(args) -> int:
                 "record_id": r.record_id, "note": res.note,
                 "submitted_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             }
+            if r.tax_amount > 0:   # 带税行：记账留拆分明细（两行费用，各自代码）
+                info["tax_split"] = {"name": r.tax_name, "net": r.net_amount,
+                                     "tax": r.tax_amount, "fee_code": gfc.tax_fee_code}
             if res.memo_ok is not None:
                 info["memo_ok"], info["memo_note"] = res.memo_ok, res.memo_note
             state.mark(r.key, info)

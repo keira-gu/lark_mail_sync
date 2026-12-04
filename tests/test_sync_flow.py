@@ -330,3 +330,74 @@ def test_multi_pdf_picks_best_invoice(tmp_path, monkeypatch):
     assert recs[0]["发票金额"] == 4395.47           # 真发票金额（非 2.34 非 4300）
     assert recs[0]["服务商名称"] == "Beta Logistics Inc."
     assert recs[0]["发票号"] == "30001"
+
+
+# ---- 税额拆分三列（2026-12-04 用户口径）：税名每行带、税额/不含税按数量摊 ----
+def _taxed_run(tmp_path, monkeypatch, tax_info, body=SAMPLE_BODY):
+    import lark_mail_sync.sync as sync_mod
+    t = FakeTransport()
+    t.file_contents["https://fake.lark.test/file/a1"] = b"PDF"
+    _seed(t, [
+        msg("c1", "Confirm X", body=body),
+        msg("i1", "Confirm X", attachments=[att("a1", "Inv.pdf")]),
+    ])
+    monkeypatch.setattr(
+        sync_mod, "extract_invoice_info", lambda content: tax_info)
+    svc, t, _ = make_service(tmp_path, t)
+    svc.run(incremental=False)
+    return list(t.records.values())
+
+
+def test_tax_split_columns_per_row(tmp_path, monkeypatch):
+    """带税发票（1200 总 / 60 税，qty 1,5,1,5）：每行 税额+不含税=摊分金额，
+    税名列每行带；两列合计=发票总税额/总不含税。"""
+    recs = _taxed_run(tmp_path, monkeypatch,
+                      {"amount": "1,200.00", "tax_amount": "60.00", "tax_name": "GST 5%"})
+    assert len(recs) == 4
+    for r in recs:
+        assert r["税名"] == "GST 5%"
+        assert r["摊分金额"] == round(r["税额"] + r["不含税金额"], 2)
+    assert sum(r["税额"] for r in recs) == 60.0
+    assert sum(r["不含税金额"] for r in recs) == 1140.0
+    by_tk = {r["TK号"]: r for r in recs}
+    assert by_tk["TK-26000002"]["税额"] == 25.0        # 60×5/12
+    assert by_tk["TK-26000002"]["不含税金额"] == 475.0  # 500−25
+    assert by_tk["TK-26000001"]["税额"] == 5.0
+    assert by_tk["TK-26000001"]["不含税金额"] == 95.0
+
+
+def test_tax_ration_rounding_keeps_identity(tmp_path, monkeypatch):
+    """税额摊分有分位尾差时：Σ税额恒=发票税额，且每行恒等式仍成立。"""
+    recs = _taxed_run(tmp_path, monkeypatch,
+                      {"amount": "100.00", "tax_amount": "6.15", "tax_name": "GST 5%"})
+    assert len(recs) == 4                              # qty 1,5,1,5 → 摊不整
+    assert sum(r["税额"] for r in recs) == 6.15
+    for r in recs:
+        assert r["摊分金额"] == round(r["税额"] + r["不含税金额"], 2)
+
+
+def test_tax_ge_amount_ignored(tmp_path, monkeypatch):
+    """税额 ≥ 发票金额 = 识别噪声：三列全留空，不拆行（走单行原行为）。"""
+    recs = _taxed_run(tmp_path, monkeypatch,
+                      {"amount": "100.00", "tax_amount": "100.00", "tax_name": "GST 5%"})
+    for r in recs:
+        assert "税名" not in r and "税额" not in r and "不含税金额" not in r
+        assert r["摊分金额"] == round(100.0 / 12 * r["数量"], 2)   # 原口径照常
+
+
+def test_tax_without_amount_leaves_columns_empty(tmp_path, monkeypatch):
+    """PDF 只识到税、没识到金额：无法摊分，税三列留空（人工补）。"""
+    body = "Confirmed. TSTU0000001 TK-26000001 1"      # 正文也无金额
+    recs = _taxed_run(tmp_path, monkeypatch,
+                      {"tax_amount": "6.15", "tax_name": "GST 5%"}, body=body)
+    for r in recs:
+        assert "税名" not in r and "税额" not in r and "不含税金额" not in r
+
+
+def test_no_tax_rows_untouched(tmp_path, monkeypatch):
+    """无税发票：三列不写，原行为不变（回归）。"""
+    recs = _taxed_run(tmp_path, monkeypatch,
+                      {"amount": "375.00", "vendor": "Bluegate Transport"})
+    for r in recs:
+        assert "税名" not in r and "税额" not in r and "不含税金额" not in r
+        assert r["发票金额"] == 375.0

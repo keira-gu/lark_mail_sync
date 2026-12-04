@@ -55,6 +55,9 @@ class Config:
     field_qty: str
     field_alloc_amount: str
     field_invoice_amount: str
+    field_tax_name: str
+    field_tax_amount: str
+    field_net_amount: str
     field_vendor: str
     field_our_company: str
     field_currency: str
@@ -104,6 +107,9 @@ class Config:
             field_qty=opt("FIELD_QTY", "数量"),
             field_alloc_amount=opt("FIELD_ALLOC_AMOUNT", "摊分金额"),
             field_invoice_amount=opt("FIELD_INVOICE_AMOUNT", "发票金额"),
+            field_tax_name=opt("FIELD_TAX_NAME", "税名"),
+            field_tax_amount=opt("FIELD_TAX_AMOUNT", "税额"),
+            field_net_amount=opt("FIELD_NET_AMOUNT", "不含税金额"),
             field_vendor=opt("FIELD_VENDOR", "服务商名称"),
             field_our_company=opt("FIELD_OUR_COMPANY", "我司名称"),
             field_currency=opt("FIELD_CURRENCY", "发票币种"),
@@ -146,6 +152,11 @@ class Config:
             (self.field_qty, FIELD_TYPE_NUMBER, "0"),
             (self.field_alloc_amount, FIELD_TYPE_NUMBER, "0.00"),
             (self.field_invoice_amount, FIELD_TYPE_NUMBER, "0.00"),
+            # 税名/税额/不含税金额（2026-12-04 用户口径）：发票 PDF 识别（GST/HST…），
+            # 税额/不含税按数量摊到每行，每行 税额+不含税金额=摊分金额
+            (self.field_tax_name, FIELD_TYPE_TEXT, ""),
+            (self.field_tax_amount, FIELD_TYPE_NUMBER, "0.00"),
+            (self.field_net_amount, FIELD_TYPE_NUMBER, "0.00"),
             (self.field_vendor, FIELD_TYPE_TEXT, ""),
             (self.field_our_company, FIELD_TYPE_TEXT, ""),
             (self.field_currency, FIELD_TYPE_TEXT, ""),
@@ -167,7 +178,8 @@ _ALLOWED_KEYS = {
     "BITABLE_APP_ID", "BITABLE_APP_SECRET", "BITABLE_APP_TOKEN", "BITABLE_TABLE_ID",
     "CONFIRM_KEYWORD",
     "FIELD_DATE", "FIELD_SUBJECT", "FIELD_RECIPIENT", "FIELD_TK", "FIELD_QTY",
-    "FIELD_ALLOC_AMOUNT", "FIELD_INVOICE_AMOUNT", "FIELD_VENDOR",
+    "FIELD_ALLOC_AMOUNT", "FIELD_INVOICE_AMOUNT",
+    "FIELD_TAX_NAME", "FIELD_TAX_AMOUNT", "FIELD_NET_AMOUNT", "FIELD_VENDOR",
     "FIELD_OUR_COMPANY", "FIELD_CURRENCY", "FIELD_INVOICE_DATE",
     "FIELD_INVOICE_DUE", "FIELD_INVOICE_NAME", "FIELD_INVOICE_NO", "FIELD_INVOICE_FILE",
     "FIELD_ERROR", "FIELD_FEE_ITEM", "FIELD_UPLOADED", "FIELD_MSG_ID",

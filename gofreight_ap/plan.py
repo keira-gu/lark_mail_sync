@@ -25,6 +25,12 @@ class ApRow:
     due_date: Optional[date]
     error: str = ""
     subject: str = ""
+    # 税额拆分（2026-12-04 用户口径）：税名=发票级；税额/不含税金额=按数量
+    # 摊到该行的值，恒等 税额+不含税金额=amount；tax_amount>0 时 GoFreight
+    # 录两条费用行（同一费用代码：一行不含税、一行税额）
+    tax_name: str = ""
+    tax_amount: float = 0.0
+    net_amount: float = 0.0
     # 「发票」附件列原始取值：[{file_token, name, size, ...}]（无附件=空）
     invoice_files: List[Dict] = field(default_factory=list)
 
@@ -83,6 +89,14 @@ def rows_from_bitable(client, cfg) -> List[ApRow]:
             amount = float(txt(f.get(cfg.field_alloc_amount)) or 0)
         except ValueError:
             amount = 0.0
+        try:
+            tax_amount = float(txt(f.get(cfg.field_tax_amount)) or 0)
+        except ValueError:
+            tax_amount = 0.0
+        try:
+            net_amount = float(txt(f.get(cfg.field_net_amount)) or 0)
+        except ValueError:
+            net_amount = 0.0
         rows.append(ApRow(
             record_id=rec.get("record_id", ""),
             invoice_no=txt(f.get(cfg.field_invoice_no)).strip(),
@@ -94,6 +108,9 @@ def rows_from_bitable(client, cfg) -> List[ApRow]:
             due_date=ms_to_date(f.get(cfg.field_invoice_due)),
             error=txt(f.get(cfg.field_error)).strip(),
             subject=txt(f.get(cfg.field_subject)).strip(),
+            tax_name=txt(f.get(cfg.field_tax_name)).strip(),
+            tax_amount=tax_amount,
+            net_amount=net_amount,
             invoice_files=[a for a in (f.get(cfg.field_invoice_file) or [])
                            if isinstance(a, dict) and a.get("file_token")],
         ))
@@ -113,7 +130,9 @@ def build_plan(
     例外（2026-11-09 起）：供应商无映射不再拦截——submit 时在供应商下拉
     自动解析（唯一候选且名称吻合才采用并缓存，失败该行转人工），见 vendors.py。
     服务商名称为空仍跳过（无词可搜）。DUE 缺失时：due_fallback_days>0 则按
-    开票日期+N 天 回退，否则跳过。"""
+    开票日期+N 天 回退，否则跳过。
+    带税行（2026-12-04）：税额>0 须 不含税金额非负 且 税额+不含税金额=摊分金额
+    （±0.01），不满足=三列口径不一致，跳过转人工核对。"""
     todo: List[ApRow] = []
     skipped: List[Tuple[str, str]] = []
     for r in rows:
@@ -128,6 +147,11 @@ def build_plan(
             why = "缺发票号/TK"
         elif r.amount <= 0:
             why = "摊分金额缺失或为0"
+        elif r.tax_amount > 0 and r.net_amount < 0:
+            why = f"不含税金额为负（{r.net_amount:.2f}，核对税额列）"
+        elif r.tax_amount > 0 and abs(round(r.net_amount + r.tax_amount - r.amount, 2)) > 0.01:
+            why = (f"税额+不含税金额≠摊分金额"
+                   f"（{r.net_amount:.2f}+{r.tax_amount:.2f}≠{r.amount:.2f}，核对三列）")
         elif r.key in submitted:
             why = "已建立应付（state 记账）"
         elif not r.vendor:

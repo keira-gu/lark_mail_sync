@@ -73,6 +73,9 @@ class FakeCfg:
     field_error = "异常报错"
     field_subject = "邮件主题"
     field_invoice_file = "发票"
+    field_tax_name = "税名"
+    field_tax_amount = "税额"
+    field_net_amount = "不含税金额"
 
 
 def test_rows_read_invoice_files_filters_invalid_entries():
