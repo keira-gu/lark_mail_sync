@@ -45,6 +45,19 @@ _RE_ISSUE_DATE = re.compile(
     r"(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4})")
 _RE_BALANCE = re.compile(r"(?i)balance\s*due[^\d\n]{0,20}(\d[\d,]*\.\d{2})")
 _RE_TOTAL_AMT = re.compile(r"(?i)total[^\d\n]{0,20}(\d[\d,]*\.\d{2})")
+# Canadian Boys Transport 版式（2026-12-03 表内存量 6 票实测定版）：
+# - 标签与值分行：`Invoice\nDate\n11/21/2026\nInvoice #\n31845`（发票号靠
+#   \s 含 \n 恰好命中现有规则；开票日期单 Date 标签取不到）；
+# - 无 Balance Due/Total 金额行，只有表格行 `… 640.00  640.00` 和
+#   全文最后一行币种前缀总额 `CAD 640.00`。
+# 金额兜底：取全文最后一个「币种码+金额」形态（与表格行数字区分：
+# 币种前缀只在总额行出现）。
+_RE_CURRENCY_TAIL = re.compile(
+    r"(?i)(" + _CURRENCIES + r")\s*\$?\s*(\d[\d,]*\.\d{2})(?![\d.])(?!.*(?:balance\s*due|total|grand\s*total|amount\s*due))",
+    re.DOTALL)
+# 开票日期兜底：独立 Date 标签行，下一行是日期值（排除 Due Date 行）
+_RE_DATE_LABEL_LINE = re.compile(
+    r"(?im)^\s*date\s*$\n\s*(\d{1,2}/\d{1,2}/\d{2,4}|\d{4}-\d{2}-\d{2})\s*$")
 # QuickBooks 两页发票（如 Invoice 1006）无 CURRENCY 块、尾款只有 $ 符号；
 # $ + 加拿大税务信号（GST/HST）→ CAD，避免币种列空白
 _RE_DOLLAR_AMOUNT = re.compile(r"\$\s*\d[\d,]*\.\d{2}")
@@ -181,6 +194,12 @@ def parse_invoice_text(text: str) -> Dict[str, str]:
             info["due_date"] = _parse_date(m_due.group(1)) or ""
         if issue_raw:
             info["issue_date"] = _parse_date(issue_raw) or ""
+        elif not info.get("issue_date"):
+            # Canadian Boys 版式：`Date` 标签独立成行，值在下一行
+            m2 = _RE_DATE_LABEL_LINE.search(text)
+            if m2 and _parse_date(m2.group(1)):
+                info["issue_date"] = _parse_date(m2.group(1))
+
     m = (_RE_CURRENCY_BLOCK.search(text) or _RE_CURRENCY_BEFORE.search(text)
          or _RE_CURRENCY_AFTER.search(text))
     if m:
@@ -191,6 +210,11 @@ def parse_invoice_text(text: str) -> Dict[str, str]:
     m = _RE_BALANCE.search(text) or _RE_TOTAL_AMT.search(text)
     if m:
         info["amount"] = m.group(1)
+    elif not info.get("amount"):
+        # Canadian Boys 版式：无 Total/Balance Due 行，全文唯一币种前缀金额=总额
+        m = _RE_CURRENCY_TAIL.search(text)
+        if m:
+            info["amount"] = m.group(2)
     return {k: v for k, v in info.items() if v}
 
 

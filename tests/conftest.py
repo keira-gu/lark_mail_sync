@@ -19,7 +19,8 @@ from lark_mail_sync.sync import MailSyncService  # noqa: E402
 BASE = "https://fake.lark.test"
 
 NEW_FIELDS = ["收到邮件日期", "邮件主题", "收件人邮箱号", "TK号", "数量",
-              "摊分金额", "发票金额", "发票", "异常报错", "费用项-结算手动提供", "消息ID"]
+              "摊分金额", "发票金额", "发票", "异常报错", "费用项-结算手动提供",
+              "是否上传系统", "消息ID"]
 LEGACY_FIELDS = ["主题", "邮件数", "最新邮件时间", "发件人", "附件数", "附件", "消息IDs"]
 
 
@@ -174,12 +175,14 @@ Thanks."""
 
 
 def msg(mid: str, subject: str, *, date: Any = "1793699500000", to: str = "ops@test",
-        body: str = "", attachments: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+        body: str = "", html: str = "",
+        attachments: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     return {
         "message_id": mid, "subject": subject, "internal_date": date,
         "head_from": {"mail_address": f"{mid}@t.c", "name": ""},
         "to": [{"mail_address": to, "name": ""}],
         "body_plain_text": body,
+        "body_html": html,
         "attachments": attachments or [],
     }
 

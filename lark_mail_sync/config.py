@@ -27,10 +27,11 @@ class ConfigError(ValueError):
     pass
 
 
-# 多维表字段类型编号（bitable field type：1=文本 2=数字 5=日期 17=附件 1001=创建时间 1002=修改时间 1005=修改人）
+# 多维表字段类型编号（bitable field type：1=文本 2=数字 5=日期 7=复选框 17=附件 1001=创建时间 1002=修改时间 1005=修改人）
 FIELD_TYPE_TEXT = 1
 FIELD_TYPE_NUMBER = 2
 FIELD_TYPE_DATETIME = 5
+FIELD_TYPE_CHECKBOX = 7
 FIELD_TYPE_ATTACHMENT = 17
 
 
@@ -64,6 +65,7 @@ class Config:
     field_invoice_file: str
     field_error: str
     field_fee_item: str
+    field_uploaded: str
     field_msg_id: str
     attachment_max_bytes: int
     sync_interval_seconds: int
@@ -112,6 +114,7 @@ class Config:
             field_invoice_file=opt("FIELD_INVOICE_FILE", "发票"),
             field_error=opt("FIELD_ERROR", "异常报错"),
             field_fee_item=opt("FIELD_FEE_ITEM", "费用项-结算手动提供"),
+            field_uploaded=opt("FIELD_UPLOADED", "是否上传系统"),
             field_msg_id=opt("FIELD_MSG_ID", "消息ID"),
             attachment_max_bytes=int(float(opt("ATTACHMENT_MAX_MB", "30")) * 1024 * 1024),
             sync_interval_seconds=int(opt("SYNC_INTERVAL_SECONDS", "300")),
@@ -153,6 +156,7 @@ class Config:
             (self.field_invoice_file, FIELD_TYPE_ATTACHMENT, ""),
             (self.field_error, FIELD_TYPE_TEXT, ""),
             (self.field_fee_item, FIELD_TYPE_TEXT, ""),
+            (self.field_uploaded, FIELD_TYPE_CHECKBOX, ""),   # 人工勾选，工具只建列不写值
             (self.field_msg_id, FIELD_TYPE_TEXT, ""),
         ]
 
@@ -166,7 +170,7 @@ _ALLOWED_KEYS = {
     "FIELD_ALLOC_AMOUNT", "FIELD_INVOICE_AMOUNT", "FIELD_VENDOR",
     "FIELD_OUR_COMPANY", "FIELD_CURRENCY", "FIELD_INVOICE_DATE",
     "FIELD_INVOICE_DUE", "FIELD_INVOICE_NAME", "FIELD_INVOICE_NO", "FIELD_INVOICE_FILE",
-    "FIELD_ERROR", "FIELD_FEE_ITEM", "FIELD_MSG_ID",
+    "FIELD_ERROR", "FIELD_FEE_ITEM", "FIELD_UPLOADED", "FIELD_MSG_ID",
     "ATTACHMENT_MAX_MB", "SYNC_INTERVAL_SECONDS",
     "SCAN_STOP_AFTER_SEEN", "ARCHIVE_FOLDER_ID", "STATE_PATH", "REQUEST_TIMEOUT",
 }

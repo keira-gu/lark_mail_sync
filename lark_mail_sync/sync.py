@@ -17,7 +17,11 @@ from .config import (
 )
 from .invoice import date_to_ms, extract_invoice_info, pick_invoice_info
 from .lark_client import LarkClient, LarkError, safe_filename
-from .parser import allocate, body_text, is_confirm, parse_confirm_email, parse_tk_rows
+from .parser import (
+    allocate, body_text, is_confirm, normalize_subject, parse_confirm_email,
+    parse_tk_rows, print_or_save_urls,
+)
+from .quickbooks import fetch_invoice_pdf
 from .state import SyncState
 
 Log = Callable[[str], None]
@@ -44,14 +48,21 @@ class SyncStats:
     records_created: int = 0
     attachments_uploaded: int = 0
     attachments_deduped: int = 0
+    qb_downloads: int = 0
     parse_failures: int = 0
     errors: List[str] = field(default_factory=list)
 
     def line(self) -> str:
         return (f"scanned={self.scanned} confirm={self.confirm_emails} "
                 f"created={self.records_created} att_uploaded={self.attachments_uploaded} "
-                f"att_dedup={self.attachments_deduped} parse_fail={self.parse_failures} "
-                f"errors={len(self.errors)}")
+                f"att_dedup={self.attachments_deduped} qb_dl={self.qb_downloads} "
+                f"parse_fail={self.parse_failures} errors={len(self.errors)}")
+
+
+def invoice_pdf_name(subject: str) -> str:
+    """QuickBooks 兜底下载的 PDF 命名：去前缀主题 → 安全文件名 + .pdf，
+    与既有「Invoice_1848_from_E_L_M_Logistics.pdf」形态一致。"""
+    return safe_filename(normalize_subject(subject)) + ".pdf"
 
 
 class MailSyncService:
@@ -252,13 +263,21 @@ class MailSyncService:
     def _process_confirm(self, m: Dict[str, Any], parsed, pool: List[Dict[str, Any]],
                          stats: SyncStats) -> None:
         cfg = self.cfg
+        subject = m.get("subject", "")
         if parsed.errors:
             stats.parse_failures += 1
 
-        # 附件：同名邮件（含本封）非内嵌附件，按文件名去重
+        # 附件：同名邮件（含本封）非内嵌附件，按文件名去重。
+        # 前缀兜底（2026-12-03 实踩）：confirm 常是「Re: X」、发票转发是「Fw: X」，
+        # 主题全等落空时按去前缀主题再找一遍；仍无附件且同主题邮件带 QuickBooks
+        # 「Print or save」链接时，进链接页自动抓发票 PDF（quickbooks.fetch_invoice_pdf）。
         att_errors: List[str] = []
         candidates = self._attachment_candidates(m, pool)
         if not candidates:
+            candidates = self._attachment_candidates(m, pool, normalize=True)
+        qb_links: List[str] = [] if candidates else self._print_or_save_links(m, pool)
+        qb_filename = invoice_pdf_name(subject) if qb_links else ""
+        if not candidates and not qb_links:
             att_errors.append("同名邮件无附件")
         tokens: List[str] = []
         infos: List[Dict[str, str]] = []
@@ -279,6 +298,24 @@ class MailSyncService:
                         infos.append(info)
                 except LarkError as e:
                     att_errors.append(f"附件 {cand['filename']} 失败: {e}")
+            for link in qb_links[:2]:  # view/print 两条链接同一发票，逐条试到取到为止
+                pdf = fetch_invoice_pdf(link)
+                if not pdf:
+                    continue
+                try:
+                    tokens.append(self.client.upload_attachment(qb_filename, pdf))
+                    stats.attachments_uploaded += 1
+                    stats.qb_downloads += 1
+                    info = extract_invoice_info(pdf)
+                    if info:
+                        infos.append(info)
+                except LarkError as e:
+                    att_errors.append(f"QuickBooks发票上传失败: {e}")
+                break
+            if qb_links and not tokens:
+                att_errors.append("QuickBooks「Print or save」链接未取到PDF")
+        elif qb_links:
+            self.log(f"[dry-run] 拟走 QuickBooks「Print or save」链接下载 {qb_filename}")
         invoice_info = pick_invoice_info(infos)
         errors = parsed.errors + att_errors
 
@@ -301,7 +338,6 @@ class MailSyncService:
         to_list = m.get("to") or []
         recipient = (to_list[0] or {}).get("mail_address", "") if to_list else ""
         date_ms = to_ms(m.get("internal_date"))
-        subject = m.get("subject", "")
         mid = m["message_id"]
 
         if not rows:  # 无 TK 行也要落一行让用户看见异常
@@ -334,6 +370,8 @@ class MailSyncService:
         # 发票名称与「发票」列附件文件名统一；发票号单独一列从 PDF 识别
         if candidates:
             shared[cfg.field_invoice_name] = candidates[0]["filename"]
+        elif qb_filename and tokens:
+            shared[cfg.field_invoice_name] = qb_filename
         if invoice_info.get("invoice_no"):
             shared[cfg.field_invoice_no] = invoice_info["invoice_no"]
         if invoice_info.get("issue_date"):
@@ -363,14 +401,22 @@ class MailSyncService:
 
     # ---------- 同名邮件附件 ----------
 
-    def _attachment_candidates(self, m: Dict[str, Any], pool: List[Dict[str, Any]]
-                               ) -> List[Dict[str, Any]]:
-        """同名（主题全等）邮件的非内嵌附件，按文件名去重（同名转发常见）。"""
+    def _attachment_candidates(self, m: Dict[str, Any], pool: List[Dict[str, Any]],
+                               normalize: bool = False) -> List[Dict[str, Any]]:
+        """同名邮件的非内嵌附件，按文件名去重（同名转发常见）。
+
+        normalize=True 时主题忽略 Re:/Fw:/Fwd: 前缀再匹配一遍——2026-12-03 实踩：
+        confirm 回复是「Re: X」，发票 PDF 常挂在「Fw: X」转发上，全等匹配取不到。
+        """
         subject = m.get("subject") or ""
+        key = normalize_subject(subject) if normalize else subject
+        if not key:
+            return []
         seen_names = set()
         out: List[Dict[str, Any]] = []
         for x in pool:
-            if (x.get("subject") or "") != subject:
+            x_subject = x.get("subject") or ""
+            if (normalize_subject(x_subject) if normalize else x_subject) != key:
                 continue
             for a in x.get("attachments") or []:
                 if a.get("is_inline") or not a.get("id"):
@@ -380,4 +426,23 @@ class MailSyncService:
                     continue
                 seen_names.add(name)
                 out.append({"message_id": x["message_id"], "att": a, "filename": name})
+        return out
+
+    def _print_or_save_links(self, m: Dict[str, Any], pool: List[Dict[str, Any]]
+                             ) -> List[str]:
+        """同主题（忽略 Re:/Fw: 前缀）邮件里的 QuickBooks「Print or save」链接。
+
+        2026-12-03 实踩：有供应商用 QuickBooks 开票，原始发票邮件只有
+        「Print or save」链接没有附件；转发链把这封原文引用进来，链接才可见。
+        """
+        key = normalize_subject(m.get("subject") or "")
+        out: List[str] = []
+        if not key:
+            return out
+        for x in pool:
+            if normalize_subject(x.get("subject") or "") != key:
+                continue
+            for url in print_or_save_urls(x):
+                if url not in out:
+                    out.append(url)
         return out

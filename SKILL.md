@@ -175,7 +175,10 @@ python_venv/Scripts/python -m gofreight_ap --env-file .env cardispatch 美国服
 
 - `sync` 正常输出为每封新邮件的录入计划/结果行；`无待处理 confirm 邮件。`= 邮箱里没有新确认邮件，正常。
 - 某些邮件会以「异常报错」列落表（**这是设计行为，不是故障**）：未识别 TK 行、正文与 PDF 均无金额、
-  同名邮件无附件等。落表后由人工在多维表里补，详见 `references/录入口径.md`。
+  同名邮件无附件、QuickBooks「Print or save」链接未取到PDF 等。落表后由人工在多维表里补，
+  详见 `references/录入口径.md`。同名邮件取附件自带两级兜底：精确同名落空按去前缀主题（Re:/Fw: 不分）
+  再找；仍无附件且同主题邮件带 QuickBooks「Print or save」链接时自动进链接页抓发票 PDF
+  （需 playwright+Chrome/Edge，未装则落异常行等下轮）。
 - 每行都会写「消息ID」列（系统幂等列，用户界面上通常已隐藏，别当成脏数据删掉——
   rebuild-state 靠它恢复游标）。
 - `gofreight_ap plan` 输出 = 待录清单（发票号 | TK | 供应商→编号或「自动解析」 | 金额币种 |
@@ -213,7 +216,8 @@ python_venv/Scripts/python -m gofreight_ap --env-file .env cardispatch 美国服
 | `[token]` 行失败 | app_id/app_secret 不匹配或网络不通 | 先测网络（open.larksuite.com），再核对凭证 |
 | 换电脑/删了 data 目录后想同步 | 本机游标没了 | 先 `rebuild-state` 再 `sync`；**绝不能 backfill** |
 | 表里出现重复行 | 在空游标机器上跑过 backfill，或游标损坏 | 停止自动处理；提示用户人工在多维表删重复行，然后 `rebuild-state` 重建游标 |
-| 某行异常报错=「同名邮件无附件」 | confirm 邮件与带 PDF 的转发间隔几秒先后到达，同步正好夹在中间（罕见） | 把该组行连同「消息ID」情况报给管理员处理，不要自行删行后重跑 backfill |
+| 某行异常报错=「同名邮件无附件」 | 同名族（含去前缀 Re:/Fw: 匹配）真没有附件，也没有 QuickBooks「Print or save」链接可兜底 | 把该组行连同「消息ID」情况报给管理员处理，不要自行删行后重跑 backfill |
+| 某行异常报错=「QuickBooks「Print or save」链接未取到PDF」 | 链接存在但抓取失败：playwright 未装 / 本机无 Chrome/Edge / 链接过期 | `pip install -r requirements-gofreight.txt` 后下轮 sync 自动重试；仍失败让用户向服务商索要 PDF |
 | sync 总说「无待处理」但邮箱里明明有 | 6 个权限没开齐（常见漏了 subject/body 读取，返回空但不报错） | 按 `references/应用申请指引.md` 第 2 步补齐权限并重新发布 |
 | pip 安装超时/失败 | 网络问题 | `setup.bat` 会自动换清华镜像重试；仍失败让用户检查网络/代理 |
 | 输出中文乱码 | 控制台代码页 | 运行前 `chcp 65001`；双击 `sync.bat` 已内置 |

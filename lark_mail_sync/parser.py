@@ -32,7 +32,9 @@ _AMOUNT_KEYWORD = re.compile(
     r"(\d{1,3}(?:,\d{3})*\.\d{1,2})", re.IGNORECASE)
 _CURRENCY_PREFIX = re.compile(
     r"(?:CAD|USD|CNY|EUR|MXN|AUD|\$|¥|￥|€)\s*(\d{1,3}(?:,\d{3})*\.\d{1,2})", re.IGNORECASE)
+_SUBJECT_PREFIX = re.compile(r"^\s*(?:(?:re|fw|fwd)\s*[:：]\s*)+", re.IGNORECASE)
 _TAG = re.compile(r"<[^>]+>")
+_ANCHOR = re.compile(r'<a\b[^>]*?href="([^"]+)"[^>]*>(.*?)</a>', re.IGNORECASE | re.DOTALL)
 
 
 def html_to_text(html: str) -> str:
@@ -67,6 +69,39 @@ def body_text(message: dict) -> str:
     if not body:
         body = html_to_text(message.get("body_html") or "")
     return body
+
+
+def normalize_subject(subject: str) -> str:
+    """去掉 Re:/Fw:/Fwd: 前缀（可叠加），用于同名邮件跨前缀匹配。
+
+    2026-12-03 实踩：confirm 回复主题是「Re: Invoice 26101701 …」，
+    带发票 PDF / QuickBooks 链接的转发是「Fw: Invoice 26101701 …」——
+    主题全等匹配落空，表里落「同名邮件无附件」。去前缀后两族才对得上。
+    """
+    return _SUBJECT_PREFIX.sub("", (subject or "").strip()).strip()
+
+
+def decoded_body_html(message: dict) -> str:
+    """body_html 原文；整段 URL-safe base64 时先解码（2026-12-03 转发邮件实测）。
+
+    与 body_plain_text 同一坑：Lark mail batch_get 返回的 body_html
+    可能整段是 base64，不解码则所有 <a href> 全部不可见。
+    """
+    html = message.get("body_html") or ""
+    if html:
+        html = try_base64_decode(html)
+    return html
+
+
+def print_or_save_urls(message: dict) -> List[str]:
+    """邮件 HTML 里锚文本含「Print or save」的链接（QuickBooks 发票页入口），
+    按出现顺序去重。链接只存在于 HTML（纯文本正文没有），故须走 body_html。"""
+    out: List[str] = []
+    for href, inner in _ANCHOR.findall(decoded_body_html(message)):
+        if re.search(r"print\s+or\s+save", _TAG.sub(" ", inner), re.IGNORECASE):
+            if href not in out:
+                out.append(href)
+    return out
 
 
 def is_confirm(subject: str, body: str = "",

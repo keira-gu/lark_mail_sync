@@ -255,3 +255,54 @@ def test_pick_first_on_tie():
     a = {"vendor": "ACME Inc.", "invoice_no": "1", "amount": "10.00"}
     b = {"vendor": "BETA Inc.", "invoice_no": "2", "amount": "20.00"}
     assert pick_invoice_info([a, b]) == a          # 同分取先出现者
+
+
+# ---- Canadian Boys Transport 版式（2026-12-03 表内存量 6 票实测定版）----
+# pypdf 抽取出的文本形态：标签与值分行（`Invoice\nDate\n11/21/2026\nInvoice #\n31845`），
+# 无 Total/Balance Due 金额行，全文唯一币种前缀金额（`CAD 640.00`）= 总额。
+CB_TEXT = """Invoice
+Date
+11/21/2026
+Invoice #
+31845
+Invoice To
+Flow-X International Canada Inc.
+6830 Columbus Rd
+Anytown, ON A1A 1A1
+Canadian Boys Transport Ltd
+12453 69 A  Avenue
+Surrey, BC V3W 0L8
+Terms
+Net 30 days
+GST/HST No. 848688115
+Total
+Make a cheque payable to Canadian Boys Transport Ltd.
+If you have any question regarding this invoice please contact Hardeep at
+778-564-1881 or Email : accounting@example.ca
+Date From To ReturnContainer # Ref # QtyJob # Bk # Rate Amount
+11/17/2026 dp-pacific highway-dp HMMU0000000  126000000  640.00  640.00
+CAD 640.00"""
+
+
+def test_cb_layout_amount_from_currency_tail():
+    """Canadian Boys 版式：无 Total/Balance Due 金额行 → 币种前缀尾行兜底取金额。"""
+    info = parse_invoice_text(CB_TEXT)
+    assert info["amount"] == "640.00"
+    assert info["currency"] == "CAD"
+    # 发票号靠 Invoice # 标签（值在下一行，\s 含 \n 命中）
+    assert info["invoice_no"] == "31845"
+    # 开票日期：独立 Date 标签行的下一行值
+    assert info["issue_date"] == "2026-11-21"
+
+
+def test_cb_rules_not_break_existing_layouts():
+    """币种尾行兜底是 elif（Total/Balance Due 优先），通用版式不受影响。"""
+    assert parse_invoice_text(ABC_TEXT)["amount"] == "185.00"
+    assert parse_invoice_text(BLUEGATE_TEXT)["amount"] == "375.00"
+    assert parse_invoice_text(NORTHLINE_TEXT)["issue_date"] == "2026-10-18"
+
+
+def test_cb_amount_only_when_no_keyword_amount():
+    """正文里若真有 Total <金额> 行，币种尾行绝不抢（elif 语义）。"""
+    text = CB_TEXT.replace("Total\n", "Total 999.99\n")
+    assert parse_invoice_text(text)["amount"] == "999.99"
