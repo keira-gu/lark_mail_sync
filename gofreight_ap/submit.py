@@ -45,6 +45,13 @@ class GfConfig:
     tax_fee_name: str = ""
     shot_dir: str = "runtime-outputs/gofreight"
     browser_state: str = "runtime-outputs/gofreight/state.json"
+    # 截图模式（2026-12-07）：always=每步留痕（现状默认，审计证据完整）；
+    # fail=只留关键证据（FAIL_*/预检命中/重复弹窗/备忘录跳过），过程截图全免——
+    # 每行省 ~5-7 张 PNG（约 0.5~2s/行）
+    shot_mode: str = "always"
+    # 会话锁等待上限（秒）：None=用环境变量 GOFREIGHT_LOCK_WAIT_SECONDS，再默认 1800。
+    # .env 只进 raw 字典不进 os.environ，所以该配置必须经 GfConfig 接线才生效
+    lock_wait_seconds: Optional[float] = None
     headless: bool = True
 
 
@@ -78,7 +85,19 @@ def _shot_dir(cfg: GfConfig) -> Path:
     return p
 
 
+# fail 模式下仍必须保留的关键证据后缀（防重/弹窗/跳过的留痕，一张都不能省）
+_KEEP_SHOT_SUFFIXES = ("_00_precheck_exists", "_04_dup_confirm", "_04_mbl_dup",
+                       "memo_skip")
+
+
+def _keep_shot(name: str) -> bool:
+    """fail 模式下该截图要不要留：FAIL_* 全留 + 关键证据后缀全留，其余过程截图免。"""
+    return ("FAIL_" in name) or name.endswith(_KEEP_SHOT_SUFFIXES)
+
+
 def _shot(page, cfg: GfConfig, name: str) -> str:
+    if cfg.shot_mode == "fail" and not _keep_shot(name):
+        return f"{name}.png"   # 未实拍也返回名，日志/返回值口径不变
     path = _shot_dir(cfg) / f"{name}.png"
     try:
         page.screenshot(path=str(path), full_page=False)
@@ -209,6 +228,8 @@ def gf_session_lock(cfg: "GfConfig", wait_seconds: Optional[float] = None):
       硬闯=互踢，两边轮流重登比排队更慢；
     - 进程崩溃 OS 自动释放（msvcrt/fcntl 语义），无陈锁文件问题。
     等待上限默认 1800s，环境变量 GOFREIGHT_LOCK_WAIT_SECONDS 可调。"""
+    if wait_seconds is None:
+        wait_seconds = cfg.lock_wait_seconds
     if wait_seconds is None:
         try:
             wait_seconds = float(os.environ.get(_LOCK_WAIT_ENV, "1800"))

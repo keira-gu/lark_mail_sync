@@ -61,6 +61,8 @@ def _gather(args) -> tuple:
         tax_fee_code=tax_fee_code, tax_fee_name=tax_fee_name,
         shot_dir=_gf(raw, "GOFREIGHT_SHOT_DIR", "runtime-outputs/gofreight"),
         browser_state=_gf(raw, "GOFREIGHT_BROWSER_STATE", "runtime-outputs/gofreight/state.json"),
+        shot_mode=_gf(raw, "GOFREIGHT_SHOT_MODE", "always") or "always",
+        lock_wait_seconds=float(_gf(raw, "GOFREIGHT_LOCK_WAIT_SECONDS", "1800") or 1800),
     )
     return cfg, vendor_map, state, gfc, raw, vendor_cache
 
@@ -87,7 +89,7 @@ def _plan(args) -> int:
 
     print(f"GoFreight 建立应付计划：待录 {len(todo)} 行，跳过 {len(skipped)} 行"
           f"（数量 1 × 单价；无税 1 行 ×{gfc.fee_code}，带税 2 行："
-          f"不含税 ×{gfc.fee_code} + 税额 ×{gfc.tax_fee_code or '未配'}}）")
+          f"不含税 ×{gfc.fee_code} + 税额 ×{gfc.tax_fee_code or '未配'}）")
     for i, r in enumerate(todo, 1):
         v = vendor_map.get(r.vendor)
         dest = v["code"] if v else "自动解析"
@@ -187,7 +189,9 @@ def cmd_memo(args) -> int:
         base_url=_gf(_raw, "GOFREIGHT_BASE_URL").rstrip("/"), user=_gf(_raw, "GOFREIGHT_USER"),
         password=_gf(_raw, "GOFREIGHT_PASSWORD"), fee_code=_gf(_raw, "GOFREIGHT_FEE_CODE"),
         shot_dir=_gf(_raw, "GOFREIGHT_SHOT_DIR", "runtime-outputs/gofreight"),
-        browser_state=_gf(_raw, "GOFREIGHT_BROWSER_STATE", "runtime-outputs/gofreight/state.json"))
+        browser_state=_gf(_raw, "GOFREIGHT_BROWSER_STATE", "runtime-outputs/gofreight/state.json"),
+        shot_mode=_gf(_raw, "GOFREIGHT_SHOT_MODE", "always") or "always",
+        lock_wait_seconds=float(_gf(_raw, "GOFREIGHT_LOCK_WAIT_SECONDS", "1800") or 1800))
     from .memo import MemoCtx, run_memo_batch
     memo_ctx = MemoCtx(client=client, cfg=cfg,
                        att_dir=Path(_gf(_raw, "GOFREIGHT_ATTACHMENT_DIR",
@@ -230,7 +234,9 @@ def cmd_cardispatch(args) -> int:
                               ("GOFREIGHT_PASSWORD", pwd)] if not v]
     if missing:
         raise ConfigError(f".env 缺 {missing}（卡派对账需要）")
-    gfc = GfConfig(base_url=base.rstrip("/"), user=user, password=pwd)
+    gfc = GfConfig(base_url=base.rstrip("/"), user=user, password=pwd,
+                   shot_mode=_gf(raw, "GOFREIGHT_SHOT_MODE", "always") or "always",
+                   lock_wait_seconds=float(_gf(raw, "GOFREIGHT_LOCK_WAIT_SECONDS", "1800") or 1800))
 
     if args.probe:
         if not args.tk:
