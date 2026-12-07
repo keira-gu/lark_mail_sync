@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from .submit import GoFreightStepError, _shot
+from .submit import GoFreightStepError, _poll, _shot
 
 # 页面侧脚本：定位备忘录 portlet + memo 控制器 scope（AngularJS，沿 DOM 向上找）
 _JS_FIND = """() => {
@@ -124,6 +124,11 @@ def _read_state(page) -> Optional[Dict]:
     return page.evaluate(_JS_STATE)
 
 
+def _selected_subject(page) -> str:
+    """当前选中备忘录的标题（没选中/读不到=空串）——轮询选中的就绪条件。"""
+    return ((_read_state(page) or {}).get("selected") or {}).get("subject") or ""
+
+
 def upload_memo(page, row, ctx: MemoCtx, gfc, prefix: str) -> str:
     """在会计页（submit 后停留页 / memo 子命令跳转页）为该行 TK 上传发票备忘录。
 
@@ -138,7 +143,7 @@ def upload_memo(page, row, ctx: MemoCtx, gfc, prefix: str) -> str:
     if _read_state(page) is None:
         raise GoFreightStepError(f"{prefix}_memo_portlet", "页面上找不到备忘录 portlet")
     page.evaluate(_JS_EXPAND)
-    page.wait_for_timeout(1200)
+    _poll(page, lambda: bool((_read_state(page) or {}).get("expanded")), 1200, 250)
     st = _read_state(page)
     if st is None or not st.get("found"):
         raise GoFreightStepError(f"{prefix}_memo_portlet", "备忘录 portlet 读取失败")
@@ -155,7 +160,8 @@ def upload_memo(page, row, ctx: MemoCtx, gfc, prefix: str) -> str:
 
     if act == "create":
         page.locator("button[ng-click*='openMemoModal']").first.click()
-        page.wait_for_timeout(2000)
+        _poll(page, lambda: page.locator("input[ng-model='vm.memo.subject']").count() > 0,
+              2000, 250)
         page.locator("input[ng-model='vm.memo.subject']").fill(row.invoice_no)
         page.locator("textarea[ng-model='vm.memo.content']").fill(
             f"发票附件 {'、'.join(names)}（lark_mail_sync 自动上传）")
@@ -165,7 +171,7 @@ def upload_memo(page, row, ctx: MemoCtx, gfc, prefix: str) -> str:
             raise GoFreightStepError(f"{prefix}_memo_save_disabled", "储存按钮不可点（标题没填上？）")
         _shot(page, gfc, f"{prefix}_memo_01_filled")
         save.first.click()
-        page.wait_for_timeout(4000)
+        page.wait_for_timeout(500)   # 下方选行循环自带轮询，不再盲等 4s
 
     # 选行：按「标题列（第2列）文本全等」精确匹配。不能整行 has_text——
     # 行内会显示附件文件名（内含其他发票号），且同柜专人的「发票」备忘录
@@ -174,7 +180,7 @@ def upload_memo(page, row, ctx: MemoCtx, gfc, prefix: str) -> str:
         '.portlet:has(.caption:has-text("备忘录")) .table-scroll-body tbody tr')
     selected = False
     last_sel = None
-    for _ in range(10):  # 新建行渲染可能滞后，轮询
+    for _ in range(10):  # 新建行渲染可能滞后，轮询（等待收细，总上限不变 ~15s）
         n = rows_loc.count()
         clicked = False
         for i in range(n):
@@ -185,14 +191,12 @@ def upload_memo(page, row, ctx: MemoCtx, gfc, prefix: str) -> str:
                 clicked = True
                 break
         if clicked:
-            page.wait_for_timeout(1500)
-            st = _read_state(page)
-            last_sel = ((st or {}).get("selected") or {}).get("subject")
-            if last_sel == row.invoice_no:
+            if _poll(page, lambda: _selected_subject(page) == row.invoice_no, 1500, 300):
                 selected = True
                 break
+            last_sel = _selected_subject(page)
         else:
-            page.wait_for_timeout(1500)
+            page.wait_for_timeout(500)
     if not selected:
         _shot(page, gfc, f"{prefix}_memo_FAIL_select")
         raise GoFreightStepError(
@@ -202,10 +206,10 @@ def upload_memo(page, row, ctx: MemoCtx, gfc, prefix: str) -> str:
 
     # 上传：选中后 ngIf 渲染常驻 input[type=file]，set_input_files 直接触发 uploader
     finp = page.locator("hc-attachment input[type=file]")
-    for _ in range(8):
+    for _ in range(20):  # 最多 ~8s（原 8×1s；400ms 粒度，选中即渲染通常秒到）
         if finp.count():
             break
-        page.wait_for_timeout(1000)
+        page.wait_for_timeout(400)
     if not finp.count():
         _shot(page, gfc, f"{prefix}_memo_FAIL_upload_input")
         raise GoFreightStepError(f"{prefix}_memo_upload_input", "hc-attachment 上传控件没渲染")
@@ -213,8 +217,8 @@ def upload_memo(page, row, ctx: MemoCtx, gfc, prefix: str) -> str:
 
     # 验证：轮询 attached_documents 直到缺失集到齐（服务端落库才算成）
     done = False
-    for _ in range(26):  # 最多 ~40s
-        page.wait_for_timeout(1500)
+    for _ in range(100):  # 最多 ~40s（原 26×1.5s；400ms 粒度）
+        page.wait_for_timeout(400)
         st = _read_state(page)
         docs = ((st or {}).get("selected") or {}).get("docs", [])
         if all(n in docs for n in todo_names):
@@ -233,10 +237,10 @@ def run_memo_batch(rows: List, gfc, ctx: MemoCtx,
                    on_result: Optional[Callable] = None) -> List[Dict]:
     """补传场景（memo 子命令）：一个浏览器会话顺序处理多行；只传备忘录不建应付。"""
     from playwright.sync_api import sync_playwright
-    from .submit import _ensure_logged_in, _launch
+    from .submit import _ensure_logged_in, _launch, gf_session_lock
 
     results: List[Dict] = []
-    with sync_playwright() as pw:
+    with gf_session_lock(gfc), sync_playwright() as pw:
         browser = _launch(pw)
         bctx = browser.new_context(
             storage_state=gfc.browser_state if Path(gfc.browser_state).exists() else None,
@@ -252,7 +256,9 @@ def run_memo_batch(rows: List, gfc, ctx: MemoCtx,
             try:
                 acct = f"{gfc.base_url}/truck/shipment/accounting/{row.tk}/"
                 _ensure_logged_in(page, gfc, acct)
-                page.wait_for_timeout(6000)
+                # 等备忘录 portlet 就绪（比网络静默更精准；到顶由 upload_memo
+                # 的 portlet 报错兜底，行为不比盲等差）
+                _poll(page, lambda: bool(_read_state(page)), 8000, 400)
                 r["note"] = upload_memo(page, row, ctx, gfc, prefix)
                 r["ok"] = True
                 print(f"  [{i}/{len(rows)}] {row.key} → 备忘录 OK {r['note']}")

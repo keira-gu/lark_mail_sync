@@ -2,12 +2,23 @@
 """Playwright 提交端：把一条 ApRow 录进 GoFreight 建立应付（试点 pilot2 全量移植）。
 
 每步失败即截图并抛 GoFreightStepError，批处理记下该行失败、继续下一行；
-会话过期自动重登（约 15 分钟过期 + 单会话互踢，实测）。"""
+会话过期自动重登（约 15 分钟过期 + 单会话互踢，实测）。
+
+2026-12-07 提速（两轮）：固定 sleep → 条件轮询（_poll / _poll_stable / _settle_load），
+外加单元格编辑器就绪轮询、下拉面板重点击（_open_vendor_panel，替代表单盲等 2s）、
+打字节奏收紧、验证页免重载、附件批量预取（挪出页面关键路径）。
+语义不变性：条件早到早走；到顶/异常照常继续后续代码，与原固定 sleep 完全等价，
+由既有读回校验与 _die 兜底接管。防双录预检、逐格读回、弹窗分支、单会话约束均未动。"""
 from __future__ import annotations
 
+import contextlib
+import os
+import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 from .plan import ApRow
 from .vendors import VendorCache, derive_search_terms, match_vendor, parse_candidate
@@ -81,6 +92,158 @@ def _die(page, cfg: GfConfig, step: str, msg: str = "") -> None:
     raise GoFreightStepError(step, msg)
 
 
+def _poll(page, cond, cap_ms: int, interval_ms: int = 300) -> bool:
+    """轮询 cond() 直到为真或封顶（替代固定 sleep）：条件早到早走；到顶/异常照常
+    继续后续代码——与原固定 sleep 完全等价，由既有读回校验/失败兜底接管。
+    cond 抛异常（导航/渲染瞬间读不到）视作未就绪，下一轮再试。"""
+    deadline = time.monotonic() + cap_ms / 1000.0
+    while True:
+        try:
+            ok = bool(cond())
+        except Exception:  # noqa: BLE001 — 瞬时异常≠失败，等下一轮
+            ok = False
+        if ok:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        page.wait_for_timeout(interval_ms)
+
+
+def _poll_stable(page, read, cap_ms: int, interval_ms: int = 300, accept=None):
+    """轮询 read() 直到连续两次读数一致且 accept 通过，或封顶；返回最后一次读数。
+    accept 默认恒真；供应商候选列表用 accept=非空——防空列表「稳定」提前返回
+    （搜索结果未到时连读两次空也会被误判就绪，等于提前放弃）。"""
+    if accept is None:
+        accept = lambda v: True  # noqa: E731
+    deadline = time.monotonic() + cap_ms / 1000.0
+    last = None
+    while True:
+        try:
+            cur = read()
+        except Exception:  # noqa: BLE001
+            cur = None
+        if cur is not None and cur == last and accept(cur):
+            return cur
+        last = cur
+        if time.monotonic() >= deadline:
+            return cur if cur is not None else []
+        page.wait_for_timeout(interval_ms)
+
+
+def _open_vendor_panel(page, cap_ms: int = 2500) -> bool:
+    """点开供应商下拉直到面板可见。表单刚渲染的几百 ms 内点击会静默失效——
+    用「点击→轮询面板→重点击」替代盲等（比固定 sleep 更快也更稳）。
+    ng-select 关闭后面板节点可能留在 DOM（隐藏），一律按 :visible 判断。"""
+    panel = page.locator(".ng-dropdown-panel:visible")
+    if _poll(page, lambda: panel.count() > 0, 200, 80):
+        return True
+    deadline = time.monotonic() + cap_ms / 1000.0
+    while True:
+        try:
+            page.locator(".ng-select-container").first.click()
+        except Exception:  # noqa: BLE001 — 未就绪时点击可能落空，重试
+            pass
+        if _poll(page, lambda: panel.count() > 0, 700, 100):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+
+
+def _settle_load(page, cap_ms: int = 6000) -> None:
+    """等网络静默（networkidle）替代盲等固定时长：页面 XHR 常在 2~4s 就绪，
+    早静默早走；长轮询/超时按「到顶」处理，与原固定 sleep 等价，后续校验兜底。"""
+    try:
+        page.wait_for_load_state("networkidle", timeout=cap_ms)
+    except Exception:  # noqa: BLE001 — 到顶/永静不下来都照常继续
+        pass
+
+
+# ---------- GoFreight 全机会话锁（单会话互踢 → 同账号排队串行） ----------
+
+_LOCK_WAIT_ENV = "GOFREIGHT_LOCK_WAIT_SECONDS"
+
+
+def _try_lock(fh) -> bool:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock(fh) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+def _lock_path(cfg: "GfConfig") -> Path:
+    """锁名按 (服务器, 账号) 分键：同账号全机互斥；将来第二账号天然并行不排队。"""
+    host = urlparse(cfg.base_url).hostname or "gofreight"
+    user = (cfg.user or "anon").replace(":", "_").replace(os.sep, "_")
+    return Path(tempfile.gettempdir()) / f"gf_session_{host}_{user}.lock"
+
+
+@contextlib.contextmanager
+def gf_session_lock(cfg: "GfConfig", wait_seconds: Optional[float] = None):
+    """同账号 GoFreight 浏览器会话全机互斥（老链/新 watch/对账 cardispatch 都过这里）。
+
+    互踢机制：服务端同账号只保一个活会话，两个进程各自 state.json 交替登录
+    会把对方踢下线、被迫轮流重登（每轮 +11s 且易翻车成登录失败）。
+    本锁把「同一账号的浏览器会话」全机排队串行化：
+    - 锁空闲 → 立刻拿到，零开销；
+    - 锁被占 → 排队等（打印提示），等不到超时抛错**绝不硬闯**——
+      硬闯=互踢，两边轮流重登比排队更慢；
+    - 进程崩溃 OS 自动释放（msvcrt/fcntl 语义），无陈锁文件问题。
+    等待上限默认 1800s，环境变量 GOFREIGHT_LOCK_WAIT_SECONDS 可调。"""
+    if wait_seconds is None:
+        try:
+            wait_seconds = float(os.environ.get(_LOCK_WAIT_ENV, "1800"))
+        except ValueError:
+            wait_seconds = 1800.0
+    path = _lock_path(cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(path, "a+")
+    try:
+        deadline = time.monotonic() + max(float(wait_seconds), 0.0)
+        printed = False
+        while True:
+            if _try_lock(fh):
+                break
+            if not printed:
+                print(f"    GoFreight 会话锁被占用（{path.name}），排队等待…")
+                printed = True
+            if time.monotonic() >= deadline:
+                raise GoFreightStepError(
+                    "session_lock",
+                    f"等锁超时 {wait_seconds:.0f}s：另一 GoFreight 批次未结束"
+                    f"（调整 {_LOCK_WAIT_ENV} 或错峰运行）")
+            time.sleep(1.0)
+        try:
+            fh.seek(0)
+            fh.truncate()
+            fh.write(f"{os.getpid()}\n")
+            fh.flush()
+            yield
+        finally:
+            _unlock(fh)
+    finally:
+        fh.close()
+
+
 def fee_lines(row: ApRow, cfg: GfConfig) -> List[Tuple[float, str, str]]:
     """费用行清单 [(金额, 费用代码, 费用名称)]（用户口径 2026-12-04）：
 
@@ -110,12 +273,12 @@ def _ensure_logged_in(page, cfg: GfConfig, url: str) -> None:
     if "/login/" not in page.url:
         return
     print("    会话过期，重新登录…")
-    page.wait_for_timeout(3000)
+    _poll(page, lambda: page.locator("input[name='username']").count() > 0, 3000, 200)
     page.fill("input[name='username']", cfg.user)
     page.fill("input[name='password']", cfg.password)
     page.wait_for_timeout(500)
     page.keyboard.press("Enter")
-    page.wait_for_timeout(8000)
+    _poll(page, lambda: "/login/" not in page.url, 8000, 500)
     if "/login/" in page.url:
         _die(page, cfg, "login", "登录未成功（账号密码？单会话互踢？）")
     page.goto(url, wait_until="domcontentloaded", timeout=45000)
@@ -131,7 +294,7 @@ def _set_date(page, cfg: GfConfig, field_name: str, value: str) -> None:
     inp.first.fill(value)
     page.keyboard.press("Escape")   # datepicker 挡点击，按两次收起（试点实测）
     page.keyboard.press("Escape")
-    page.wait_for_timeout(400)
+    _poll(page, lambda: inp.first.input_value() == value, 800, 150)
     if inp.first.input_value() != value:
         _die(page, cfg, f"date_{field_name}",
              f"填入={inp.first.input_value()!r} 期望={value!r}")
@@ -139,15 +302,16 @@ def _set_date(page, cfg: GfConfig, field_name: str, value: str) -> None:
 
 def _vendor_option_texts(page, term: str) -> List[str]:
     """打开供应商下拉 → 输入搜索词 → 读候选文本列表 → 清词收起（不点选）。"""
-    page.locator(".ng-select-container").first.click()
-    page.wait_for_timeout(1200)
-    page.keyboard.type(term, delay=90)
-    page.wait_for_timeout(2500)
-    texts = [t.strip() for t in page.locator(".ng-option").all_inner_texts() if t.strip()]
+    _open_vendor_panel(page)
+    page.keyboard.type(term, delay=45)
+    texts = _poll_stable(
+        page,
+        lambda: [t.strip() for t in page.locator(".ng-option").all_inner_texts() if t.strip()],
+        3000, 300, accept=lambda ts: len(ts) > 0)
     for _ in range(len(term)):
         page.keyboard.press("Backspace")
     page.keyboard.press("Escape")
-    page.wait_for_timeout(600)
+    _poll(page, lambda: page.locator(".ng-dropdown-panel:visible").count() == 0, 600, 150)
     return texts
 
 
@@ -193,7 +357,7 @@ def _add_grid_row(page, cfg: GfConfig, prefix: str, rows, n: int) -> None:
                 "() => { document.querySelector('invoice-entry-freight-ap button.btn.green').click(); }")
         else:
             page.locator("invoice-entry-freight-ap button.btn.green").first.click()
-        page.wait_for_timeout(2500)
+        _poll(page, lambda: rows.count() > n, 2500, 250)
     if not rows.count() > n:
         _die(page, cfg, f"{prefix}_add_row", f"三次尝试加第 {n + 1} 条费用行均失败")
 
@@ -206,17 +370,18 @@ def _fill_fee_row(page, cfg: GfConfig, prefix: str, r, n: int, idx: Dict[str, in
     （GOFREIGHT_TAX_FEE_CODE，费用描述=费用名称，用户口径 2026-12-04）。
     截图命名：首行保持旧名（_02_fee/_03_row），第 2 行起带序号（_02_fee2/_03_row2）。"""
     tag = "" if n == 0 else f"{n + 1}"
-    r.locator(".ui-grid-cell").nth(idx["fee"]).click()
-    page.wait_for_timeout(1000)
-    page.keyboard.type(fee_code, delay=50)
-    page.wait_for_timeout(2200)
+    fee_cell = r.locator(".ui-grid-cell").nth(idx["fee"])
+    fee_cell.click()
+    _poll(page, lambda: fee_cell.locator("input").count() > 0, 1000, 150)
+    page.keyboard.type(fee_code, delay=25)
     # 候选挂在 body 层（ui-select appendToBody），全局找
     hit = page.locator(f".ui-select-choices-row:has-text('{fee_code}'), "
                        f".ui-select-highlight:has-text('{fee_code}')")
+    _poll(page, lambda: hit.count() > 0, 2500, 250)
     if not hit.count():
         _die(page, cfg, f"{prefix}_fee_pick{tag}", f"费用代码 {fee_code} 无候选")
     hit.first.click()
-    page.wait_for_timeout(1000)
+    _poll(page, lambda: page.locator(".ui-select-choices-row:visible").count() == 0, 1000, 200)
     fee_txt = r.locator(".ui-grid-cell").nth(idx["fee"]).inner_text().strip()
     if fee_code not in fee_txt.upper():
         _die(page, cfg, f"{prefix}_fee_check{tag}", f"费用代码格={fee_txt!r}")
@@ -226,16 +391,20 @@ def _fill_fee_row(page, cfg: GfConfig, prefix: str, r, n: int, idx: Dict[str, in
     # 带出费用名称（实测截图证实：费用代码格显示「代码: 名称」，描述列同步带出）；空/对不上时
     # 手工补填并回读验证。fee_name 为空（无税行/管理员只配了代码）则不动这列。
     if fee_name and idx.get("desc", -1) >= 0:
-        page.wait_for_timeout(600)
         desc_cell = r.locator(".ui-grid-cell").nth(idx["desc"])
+        # 系统选码后自动带出费用名称：等到带出（封顶 600ms）再决定要不要手工补
+        _poll(page, lambda: fee_name.upper() in desc_cell.inner_text().strip().upper(),
+              600, 150)
         desc_txt = desc_cell.inner_text().strip()
         if fee_name.upper() not in desc_txt.upper():
             desc_cell.click()
-            page.wait_for_timeout(600)
+            _poll(page, lambda: desc_cell.locator("input").count() > 0, 600, 150)
             page.keyboard.press("Control+a")
-            page.keyboard.type(fee_name, delay=40)
+            page.keyboard.type(fee_name, delay=25)
             page.keyboard.press("Enter")
-            page.wait_for_timeout(800)
+            _poll(page,
+                  lambda: fee_name.upper() in desc_cell.inner_text().strip().upper(),
+                  800, 150)
             desc_txt = desc_cell.inner_text().strip()
             if fee_name.upper() not in desc_txt.upper():
                 _die(page, cfg, f"{prefix}_desc{tag}",
@@ -243,7 +412,8 @@ def _fill_fee_row(page, cfg: GfConfig, prefix: str, r, n: int, idx: Dict[str, in
 
     # 币种（行内原生 select；选项序号按行定位）
     r.locator(".ui-grid-cell").nth(idx["cur"]).click()
-    page.wait_for_timeout(800)
+    cur_cell = r.locator(".ui-grid-cell").nth(idx["cur"])
+    _poll(page, lambda: cur_cell.locator("select").count() > 0, 800, 200)
     j = page.evaluate(
         """(args) => {
             const rows = document.querySelectorAll('invoice-entry-freight-ap .ui-grid-row');
@@ -258,23 +428,32 @@ def _fill_fee_row(page, cfg: GfConfig, prefix: str, r, n: int, idx: Dict[str, in
     if j < 0:
         _die(page, cfg, f"{prefix}_currency{tag}", f"行内无 {currency} 币种选项")
     r.locator("select").nth(j).select_option(label=currency)
-    page.wait_for_timeout(600)
+    # 原此处盲等 600ms：原生 select 同步设置，后续单元格各自的就绪轮询已覆盖节奏
 
     # 数量 1 × 单价 = 金额（口径：金额自动算）
     price = f"{amount:.2f}"
-    r.locator(".ui-grid-cell").nth(idx["qty"]).click()
-    page.wait_for_timeout(600)
+    qty_cell = r.locator(".ui-grid-cell").nth(idx["qty"])
+    qty_cell.click()
+    _poll(page, lambda: qty_cell.locator("input").count() > 0, 600, 150)
     page.keyboard.press("Control+a")
-    page.keyboard.type("1", delay=40)
+    page.keyboard.type("1", delay=20)
     page.keyboard.press("Enter")
-    page.wait_for_timeout(600)
-    r.locator(".ui-grid-cell").nth(idx["price"]).click()
-    page.wait_for_timeout(600)
+    price_cell = r.locator(".ui-grid-cell").nth(idx["price"])
+    price_cell.click()
+    _poll(page, lambda: price_cell.locator("input").count() > 0, 600, 150)
     page.keyboard.press("Control+a")
-    page.keyboard.type(price, delay=40)
+    page.keyboard.type(price, delay=25)
     page.keyboard.press("Enter")
-    page.wait_for_timeout(1000)
-    amt_txt = r.locator(".ui-grid-cell").nth(idx["amt"]).inner_text().strip()
+    amt_loc = r.locator(".ui-grid-cell").nth(idx["amt"])
+
+    def _amt_ready() -> bool:   # noqa: E306 — 金额格到期望值即收口，到顶仍走下方原校验
+        try:
+            return abs(float(amt_loc.inner_text().strip().replace(",", "")) - amount) <= 0.005
+        except Exception:  # noqa: BLE001 — 渲染中读不出数字视作未就绪
+            return False
+
+    _poll(page, _amt_ready, 1000, 200)
+    amt_txt = amt_loc.inner_text().strip()
     try:
         amt_val = float(amt_txt.replace(",", ""))
     except ValueError:
@@ -303,7 +482,7 @@ def submit_one(page, row: ApRow, vendor: Optional[Dict[str, str]], cfg: GfConfig
     # 且要求供应商名首词同行命中，避免纯数字发票号误撞其他数字。
     acct = f"{cfg.base_url}/truck/shipment/accounting/{row.tk}/"
     _ensure_logged_in(page, cfg, acct)
-    page.wait_for_timeout(6000)
+    _settle_load(page, 6000)
     b_pre = page.inner_text("body")
     needles = [row.invoice_no]
     if row.invoice_no.upper().startswith("INV-") and len(row.invoice_no) > 4:
@@ -319,18 +498,18 @@ def submit_one(page, row: ApRow, vendor: Optional[Dict[str, str]], cfg: GfConfig
         page.wait_for_selector(".ng-select-container", timeout=30000)
     except Exception:
         _die(page, cfg, f"{prefix}_form_load", f"表单没渲染出来 url={page.url}")
-    page.wait_for_timeout(2000)
+    # 原此处盲等 2s 等 Angular 水合——改由 _open_vendor_panel 的重点击兜住：
+    # 点早了面板不出现会自动重点击，不再需要无差别睡等
 
     # 供应商（ng-select 服务端搜索：只能打无空格短词）
     if vendor is None:
         vendor = _auto_resolve_vendor(page, row, cfg, prefix, vendor_cache)
-    page.locator(".ng-select-container").first.click()
-    page.wait_for_timeout(1200)
+    _open_vendor_panel(page)
     vopt = page.locator(f".ng-option:has-text('{vendor['code']}')")
     for attempt in range(3):
-        page.keyboard.type(vendor["search"], delay=90)
-        page.wait_for_timeout(2500)
-        if vopt.count():
+        page.keyboard.type(vendor["search"], delay=45)
+        if _poll(page, lambda: vopt.count() > 0, 2500, 250):
+            page.wait_for_timeout(250)   # 候选稳一拍再点，防点到刷新中的行
             break
         for _ in range(len(vendor["search"])):
             page.keyboard.press("Backspace")
@@ -338,7 +517,10 @@ def submit_one(page, row: ApRow, vendor: Optional[Dict[str, str]], cfg: GfConfig
     if not vopt.count():
         _die(page, cfg, f"{prefix}_vendor", f"搜不到 {vendor['code']}（候选列表）")
     vopt.first.click()
-    page.wait_for_timeout(800)
+    # 原盲等 800ms：改等日期字段可编辑（选完供应商表单就绪的信号），早到早走
+    post_date_inp = page.locator("input[name='post_date']")
+    _poll(page, lambda: post_date_inp.count() > 0 and post_date_inp.first.is_enabled(),
+          800, 150)
 
     # 日期 + 发票号
     _set_date(page, cfg, "post_date", mmdd(row.invoice_date))
@@ -355,13 +537,13 @@ def submit_one(page, row: ApRow, vendor: Optional[Dict[str, str]], cfg: GfConfig
     # 税额行费用描述=费用名称，用户口径 2026-12-04）
     area = page.locator("invoice-entry-freight-ap").first
     area.scroll_into_view_if_needed()
-    page.wait_for_timeout(600)
     rows = page.locator("invoice-entry-freight-ap .ui-grid-row")
-    cols = page.evaluate(
-        """() => {
-            const hs = document.querySelectorAll('invoice-entry-freight-ap .ui-grid-header-cell');
-            return [...hs].map(h => (h.innerText || '').trim().replace(/\\s+/g, ' '));
-        }""")
+    cols_js = """() => {
+        const hs = document.querySelectorAll('invoice-entry-freight-ap .ui-grid-header-cell');
+        return [...hs].map(h => (h.innerText || '').trim().replace(/\\s+/g, ' '));
+    }"""
+    _poll(page, lambda: page.evaluate(cols_js) != [], 800, 150)
+    cols = page.evaluate(cols_js)
     try:
         idx = {"fee": next(i for i, c in enumerate(cols) if "费用代码" in c),
                # 费用描述列（如「费用描述 英文」）不在所有部署都有 → -1 时跳过描述校验
@@ -389,12 +571,15 @@ def submit_one(page, row: ApRow, vendor: Optional[Dict[str, str]], cfg: GfConfig
     page.locator("button:has-text('储存')").first.click()
     note = ""
     saved = False
-    for _ in range(10):  # 最多 ~20s
-        page.wait_for_timeout(2000)
+    for _ in range(40):  # 最多 ~20s（500ms 粒度，原 10×2s）
+        page.wait_for_timeout(500)
         if "/accounting/invoice/entry" not in page.url:
             saved = True
             break
-        body = page.inner_text("body")
+        try:
+            body = page.inner_text("body")
+        except Exception:  # noqa: BLE001 — 保存跳转瞬间 context 销毁，下一轮再读
+            continue
         if "已存在" in body and "确定要继续储存" in body:
             page.locator("button:has-text('确认')").first.click()
             note = "同供应商发票号重复，已确认继续"
@@ -413,12 +598,14 @@ def submit_one(page, row: ApRow, vendor: Optional[Dict[str, str]], cfg: GfConfig
     if not saved:
         body = page.inner_text("body")[:400].replace("\n", " | ")
         _die(page, cfg, f"{prefix}_save", f"提交后仍在表单页：{body[:120]}")
-    page.goto(f"{cfg.base_url}/truck/shipment/accounting/{row.tk}/",
-              wait_until="domcontentloaded", timeout=45000)
-    page.wait_for_timeout(8000)
+    acct_tail = f"/truck/shipment/accounting/{row.tk}"
+    if acct_tail not in page.url:
+        # 保存跳转（表单 next= 参数）通常已落在会计页——免一次整页重载
+        page.goto(f"{cfg.base_url}{acct_tail}/",
+                  wait_until="domcontentloaded", timeout=45000)
+    _settle_load(page, 6000)
     _shot(page, cfg, f"{prefix}_05_verify")
-    b2 = page.inner_text("body")
-    if row.invoice_no not in b2:
+    if not _poll(page, lambda: row.invoice_no in page.inner_text("body"), 4000, 500):
         _die(page, cfg, f"{prefix}_verify", f"会计页没找到发票号 {row.invoice_no}")
     return note
 
@@ -436,7 +623,20 @@ def run_batch(rows: List[ApRow], vendor_map: Dict[str, Dict[str, str]], cfg: GfC
     from playwright.sync_api import sync_playwright  # 延迟 import：plan/测试不需要
 
     results: List[RowResult] = []
-    with sync_playwright() as pw:
+
+    # 附件预取：Lark 下载挪出页面关键路径（上传时缓存秒回）；预取失败不拦应付，
+    # 上传时自然重试并按原口径暴露错误
+    if memo_ctx is not None:
+        from .memo import download_invoice_files
+        for row in rows:
+            if row.invoice_files:
+                try:
+                    download_invoice_files(memo_ctx.client, memo_ctx.cfg, row,
+                                           memo_ctx.att_dir)
+                except Exception as e:  # noqa: BLE001 — 预取是优化，失败不阻主链
+                    print(f"    附件预取失败（上传时重试）：{str(e)[:80]}")
+
+    with gf_session_lock(cfg), sync_playwright() as pw:
         browser = _launch(pw)
         ctx = browser.new_context(
             storage_state=cfg.browser_state if Path(cfg.browser_state).exists() else None,

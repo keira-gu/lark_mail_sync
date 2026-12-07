@@ -522,8 +522,8 @@ def probe_tk(tk: str, gfc) -> Dict:
     备忘录异步加载，轮询 15s 防 memos=[] 时序假象（11/10 实踩）。"""
     import json
     from playwright.sync_api import sync_playwright
-    from .submit import _ensure_logged_in
-    with sync_playwright() as pw:
+    from .submit import _ensure_logged_in, gf_session_lock
+    with gf_session_lock(gfc), sync_playwright() as pw:
         browser, _bctx, page = _new_page(pw, gfc)
         try:
             acct = f"{gfc.base_url}/truck/shipment/accounting/{tk}/"
@@ -758,7 +758,7 @@ def run_cardispatch(rows: List[StmtRow], gfc, out_dir, day: Optional[date] = Non
     状态：OK / MISMATCH（金额不符，标红）/ NO_BILL（无应付行）/ NO_PDF（无附件）/
     READ_FAIL（账单行定位失败）/ FAIL（异常）。单行失败不终止批次。"""
     from playwright.sync_api import sync_playwright
-    from .submit import _ensure_logged_in
+    from .submit import _ensure_logged_in, gf_session_lock
 
     if not rows:
         return []
@@ -772,7 +772,7 @@ def run_cardispatch(rows: List[StmtRow], gfc, out_dir, day: Optional[date] = Non
         doc_cache: Dict[str, List[Tuple[bytes, str]]] = {}   # 同 TK 多行复用已下载附件
         acct_cache: Dict[str, Dict] = {}   # tk→{"picked","memo_docs"}：同 TK 多行不重复访问会计页
         pdf_text_cache: Dict = {}          # PDF 文本解析缓存（同发票跨行共享）
-        with sync_playwright() as pw:
+        with gf_session_lock(gfc), sync_playwright() as pw:
             browser, bctx, page = _new_page(pw, gfc)
             for i, row in enumerate(rows, 1):
                 prefix = f"{i:02d}_cd_{row.tk.replace('-', '')}"
@@ -792,6 +792,12 @@ def run_cardispatch(rows: List[StmtRow], gfc, out_dir, day: Optional[date] = Non
 
     # ---- 多页签并发（workers>=2）----
     import threading
+
+    # 全机会话锁横跨「预热→全部 worker 结束」——多页签批次整体对其他 GoFreight
+    # 进程互斥（老链 submit/新 watch 同时在跑也不会互踢）。手动 enter/exit 免大段
+    # 缩进；异常路径由 GC 关闭生成器释放，进程退出 OS 兜底。
+    _sess = gf_session_lock(gfc)
+    _sess.__enter__()
 
     # 预热登录：主线程先登录一次并落盘，各 worker 从同一份会话文件起跑
     with sync_playwright() as pw:
@@ -846,6 +852,7 @@ def run_cardispatch(rows: List[StmtRow], gfc, out_dir, day: Optional[date] = Non
         time.sleep(1.5)            # 错峰启动，降低撞车/限流风险
     for t in threads:
         t.join()
+    _sess.__exit__(None, None, None)
     results.sort(key=lambda r: r["row_no"])
     if errs:
         print(f"  ⚠ {len(errs)} 个页签中途退出：{errs[:3]}")
