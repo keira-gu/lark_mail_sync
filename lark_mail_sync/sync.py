@@ -9,6 +9,7 @@ Excel 附件解析 TK，其余口径不变）→ 同名邮件（含本封）附�
 """
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
@@ -19,9 +20,9 @@ from .config import (
 from .invoice import date_to_ms, extract_invoice_info, pick_invoice_info
 from .lark_client import LarkClient, LarkError, safe_filename
 from .parser import (
-    ParsedEmail, allocate, body_text, is_confirm, is_excel_attachment,
-    normalize_subject, parse_confirm_email, parse_tk_rows_xlsx,
-    print_or_save_urls,
+    ParsedEmail, allocate, body_text, confirm_typo_words, is_confirm,
+    is_excel_attachment, normalize_subject, parse_confirm_email, parse_tk_rows,
+    parse_tk_rows_xlsx, print_or_save_urls,
 )
 from .quickbooks import fetch_invoice_pdf
 from .state import SyncState
@@ -52,6 +53,7 @@ class SyncStats:
     attachments_deduped: int = 0
     qb_downloads: int = 0
     excel_tk: int = 0       # 正文无 TK 行、改由 Excel 附件解析出的业务邮件数
+    typo_warnings: List[str] = field(default_factory=list)  # 疑似 confirm 拼写错误邮件
     parse_failures: int = 0
     errors: List[str] = field(default_factory=list)
 
@@ -59,8 +61,8 @@ class SyncStats:
         return (f"scanned={self.scanned} confirm={self.confirm_emails} "
                 f"created={self.records_created} att_uploaded={self.attachments_uploaded} "
                 f"att_dedup={self.attachments_deduped} qb_dl={self.qb_downloads} "
-                f"excel_tk={self.excel_tk} parse_fail={self.parse_failures} "
-                f"errors={len(self.errors)}")
+                f"excel_tk={self.excel_tk} typo_warn={len(self.typo_warnings)} "
+                f"parse_fail={self.parse_failures} errors={len(self.errors)}")
 
 
 def invoice_pdf_name(subject: str) -> str:
@@ -202,6 +204,39 @@ class MailSyncService:
 
     # ---------- 邮件解析（正文 TK 行 + Excel 附件兜底，2026-12-08） ----------
 
+    def _warn_confirm_typos(self, pool: List[Dict[str, Any]],
+                            stats: SyncStats) -> None:
+        """疑似 confirm 拼写错误告警（2026-12-08 实踩：正文写「comnfirm」整封静默漏）。
+
+        只**提醒**，绝不自动按结算邮件处理——近似词（编辑距离≤1）+结算特征
+        （主题含 invoice / 正文有 TK 行 / 带附件）双重门槛后仍可能是普通邮件
+        （conform 是真英文词），代录风险大于漏录，交人工核对。不写表、不进
+        state：每轮 sync 持续提醒，直到邮件被正常处理或人工处理掉。
+        """
+        kw = self.cfg.confirm_keyword
+        for m in pool:
+            if self.state.is_processed(m.get("message_id", "")):
+                continue
+            subject = m.get("subject", "") or ""
+            body = body_text(m)
+            if is_confirm(subject, body, kw):
+                continue   # 真命中走正常流程
+            words = confirm_typo_words(subject + " " + body, kw)
+            if not words:
+                continue
+            has_att = [a for a in m.get("attachments") or []
+                       if not a.get("is_inline")]
+            if not (re.search(r"(?i)invoice", subject)
+                    or parse_tk_rows(body) or has_att):
+                continue   # 无结算特征：碰巧含近似词的普通邮件，不打扰
+            stats.typo_warnings.append(f"「{subject[:40]}」≈{','.join(words)}")
+            self.log(f"⚠ 疑似「{kw}」拼写错误，未按结算邮件处理："
+                     f"「{subject[:40]}」 命中 {','.join(words)}。"
+                     f"请人工核对：确属结算确认 → 让发件人重发正确拼写"
+                     f"（或回复一封含 {kw} 的邮件）即可自动录入；"
+                     f"本轮不会代录，后续每轮同步都会提醒直到处理。")
+
+
     def _parse_message(self, m: Dict[str, Any],
                        pool: List[Dict[str, Any]]) -> ParsedEmail:
         """解析一封 confirm 邮件：正文优先；正文无 TK 行时下载同主题族
@@ -276,6 +311,8 @@ class MailSyncService:
                                    self.cfg.confirm_keyword)]
         stats.confirm_emails = len(confirms)
         confirms.sort(key=lambda m: str(m.get("internal_date", "")))  # 旧→新
+        # 疑似 confirm 拼写错误告警：无 confirm 邮件也要提醒（放在早退前）
+        self._warn_confirm_typos(pool, stats)
         if not confirms:
             self.log("无待处理 confirm 邮件。")
             if not self.dry_run:

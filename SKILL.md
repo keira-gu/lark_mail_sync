@@ -186,6 +186,11 @@ python_venv/Scripts/python -m gofreight_ap --env-file .env cardispatch 美国服
   （需 playwright+Chrome/Edge，未装则落异常行等下轮）。
 - `--dry-run` 附件**下载与解析照常执行**（只读操作，预览=真跑实况，含 PDF 金额/税额/发票字段），
   只是不上传附件、不写表；QuickBooks 链接抓取较重，dry-run 仍只记计划。
+- **疑似 confirm 拼写错误提醒**（v1.11.1 起）：`⚠ 疑似「confirm」拼写错误，未按结算邮件处理`
+  = 检测到与 confirm 编辑距离≤1 的近似词（comnfirm/confrim 这类）且邮件像结算邮件
+  （主题含 invoice / 正文有 TK 行 / 带附件）。工具**只提醒、绝不代录**（防止把碰巧含
+  近似词的普通邮件误当结算），转告用户核对：确属结算确认 → 让发件人重发正确拼写
+  （或回复一封含 Confirmed 的邮件），下轮 sync 自动收；每轮 sync 都会重复提醒直到处理。
 - 每行都会写「消息ID」列（系统幂等列，用户界面上通常已隐藏，别当成脏数据删掉——
   rebuild-state 靠它恢复游标）。
 - `gofreight_ap plan` 输出 = 待录清单（发票号 | TK | 供应商→编号或「自动解析」 | 金额币种 |

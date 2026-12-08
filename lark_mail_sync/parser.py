@@ -124,6 +124,58 @@ def is_confirm(subject: str, body: str = "",
     return kw in (subject or "").lower() or kw in (body or "").lower()
 
 
+# ---------- confirm 拼写近似检测（2026-12-08：只告警，绝不自动处理） ----------
+
+_WORD_TOKEN = re.compile(r"[a-zA-Z]{4,12}")
+
+
+def _edit_distance_le_one(a: str, b: str) -> bool:
+    """Damerau-Levenshtein 距离 ≤1（插入/删除/替换/相邻换位各算 1 步）。
+
+    关键词都是 7 字符上下的小词，直接按长度分支比对，无需 DP 矩阵。
+    """
+    if abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        diff = [i for i in range(len(a)) if a[i] != b[i]]
+        if len(diff) <= 1:
+            return True   # 全同 / 一次替换
+        return (len(diff) == 2 and diff[1] == diff[0] + 1   # 相邻换位
+                and a[diff[0]] == b[diff[1]] and a[diff[1]] == b[diff[0]])
+    if len(a) > len(b):
+        a, b = b, a       # 统一成 b 比 a 多一个字符
+    i = 0
+    while i < len(a) and a[i] == b[i]:
+        i += 1
+    return a[i:] == b[i + 1:]   # 跳过多的那个字符后剩余一致
+
+
+def confirm_typo_words(text: str,
+                       keyword: str = CONFIRM_KEYWORD_DEFAULT) -> List[str]:
+    """主题/正文里与关键词「编辑距离 ≤1」的疑似拼写错误词（去重保序）。
+
+    2026-12-08 实踩：真实结算邮件正文写的是「comnfirm」（多打一个 m），
+    is_confirm 落空 → 整封结算静默漏掉，靠人眼翻收件箱才发现。此函数只做
+    **检测供告警**，调用方绝不据此自动按结算邮件处理（防止把碰巧含近似词
+    的普通邮件误判成结算）。已含关键词本体的词（confirm/confirmed/
+    confirmation…）不算——那是真命中，走 is_confirm 正常触发。
+    仅适用拉丁字母关键词（CONFIRM_KEYWORD 配中文时恒返回空）。
+    """
+    kw = (keyword or "").strip().lower()
+    if not kw or not kw.isascii():
+        return []
+    out: List[str] = []
+    seen = set()
+    for tok in _WORD_TOKEN.findall(text or ""):
+        low = tok.lower()
+        if kw in low or low in seen:
+            continue
+        seen.add(low)
+        if _edit_distance_le_one(low, kw):
+            out.append(low)
+    return out
+
+
 @dataclass
 class ParsedEmail:
     tk_rows: List[Tuple[str, int]] = field(default_factory=list)   # [(TK号, 数量)] 同TK聚合
