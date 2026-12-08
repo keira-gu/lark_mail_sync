@@ -2,7 +2,8 @@
 """同步引擎（confirm-TK 口径）：
 
 INBOX → 主题或正文（base64 解码后）含 confirm（大小写不敏感）→
-解析正文 TK 行与发票金额 → 同名邮件（含本封）附件下载上传 →
+解析正文 TK 行与发票金额（2026-12-08：正文无 TK 行时下载同主题族
+Excel 附件解析 TK，其余口径不变）→ 同名邮件（含本封）附件下载上传 →
 按 TK 逐行写入多维表，金额按数量摊分。
 解析失败不丢邮件：TK 行为空也落一行，问题写进「异常报错」列。
 """
@@ -18,8 +19,9 @@ from .config import (
 from .invoice import date_to_ms, extract_invoice_info, pick_invoice_info
 from .lark_client import LarkClient, LarkError, safe_filename
 from .parser import (
-    allocate, body_text, is_confirm, normalize_subject, parse_confirm_email,
-    parse_tk_rows, print_or_save_urls,
+    ParsedEmail, allocate, body_text, is_confirm, is_excel_attachment,
+    normalize_subject, parse_confirm_email, parse_tk_rows_xlsx,
+    print_or_save_urls,
 )
 from .quickbooks import fetch_invoice_pdf
 from .state import SyncState
@@ -49,6 +51,7 @@ class SyncStats:
     attachments_uploaded: int = 0
     attachments_deduped: int = 0
     qb_downloads: int = 0
+    excel_tk: int = 0       # 正文无 TK 行、改由 Excel 附件解析出的业务邮件数
     parse_failures: int = 0
     errors: List[str] = field(default_factory=list)
 
@@ -56,7 +59,8 @@ class SyncStats:
         return (f"scanned={self.scanned} confirm={self.confirm_emails} "
                 f"created={self.records_created} att_uploaded={self.attachments_uploaded} "
                 f"att_dedup={self.attachments_deduped} qb_dl={self.qb_downloads} "
-                f"parse_fail={self.parse_failures} errors={len(self.errors)}")
+                f"excel_tk={self.excel_tk} parse_fail={self.parse_failures} "
+                f"errors={len(self.errors)}")
 
 
 def invoice_pdf_name(subject: str) -> str:
@@ -164,15 +168,16 @@ class MailSyncService:
         安全规则（宁可漏归，绝不误动）：
         1. 只动收件箱当前可见的邮件；
         2. 只动本地游标 state.processed 已含的邮件；
-        3. 只动「所在主题组已写入多维表」的组——组内任一消息ID 在表内才算处理完；
-           组没入表 = 还没录完或解析失败待人工，以及与本工具无关的普通邮件，一律不动。
+        3. 只动「所在主题族已写入多维表」的族（去前缀主题分组，与录入口径一致）
+           ——族内任一消息ID 在表内才算处理完；族没入表 = 还没录完或解析失败
+           待人工，以及与本工具无关的普通邮件，一律不动。
         归档不影响去重：表和游标都不变，rebuild-state 依旧以表内消息ID 为准。
         """
         table_mids = self._table_message_ids()
         pool = self.collect_messages(max_pages=max_pages)
         groups: Dict[str, List[Dict[str, Any]]] = {}
         for m in pool:
-            groups.setdefault(m.get("subject") or "", []).append(m)
+            groups.setdefault(normalize_subject(m.get("subject") or ""), []).append(m)
         targets: List[Dict[str, Any]] = []
         for subject_msgs in groups.values():
             if not any(m.get("message_id") in table_mids for m in subject_msgs):
@@ -195,6 +200,69 @@ class MailSyncService:
         return {"scanned": len(pool), "targets": len(targets), "moved": moved,
                 "errors": errors}
 
+    # ---------- 邮件解析（正文 TK 行 + Excel 附件兜底，2026-12-08） ----------
+
+    def _parse_message(self, m: Dict[str, Any],
+                       pool: List[Dict[str, Any]]) -> ParsedEmail:
+        """解析一封 confirm 邮件：正文优先；正文无 TK 行时下载同主题族
+        Excel 附件解析（下载是只读操作，dry-run 也执行——否则预览会误报
+        「未解析到TK行」）。金额/发票识别不在此处，仍走原流程不变。
+
+        Excel 解析失败/无 TK 不抛错：错误写进 parsed.errors 落「异常报错」列，
+        邮件照常标记 processed（与「同名邮件无附件」同口径，人工补录）。
+        """
+        parsed = parse_confirm_email(m)
+        if parsed.tk_rows:
+            return parsed
+        excels = self._excel_candidates(m, pool)
+        if not excels:
+            return parsed
+        excel_errors: List[str] = []
+        for cand in excels:
+            try:
+                content = self._download_attachment(cand)
+            except LarkError as e:
+                excel_errors.append(f"Excel附件 {cand['filename']} 下载失败: {e}")
+                continue
+            try:
+                rows = parse_tk_rows_xlsx(content, cand["filename"])
+            except ValueError as e:
+                excel_errors.append(f"Excel附件 {cand['filename']} 解析失败: {e}")
+                continue
+            except Exception as e:  # noqa: BLE001 — openpyxl 损坏文件底层异常兜底
+                excel_errors.append(f"Excel附件 {cand['filename']} 解析异常: {e}")
+                continue
+            if rows:
+                parsed.tk_rows = rows
+                parsed.tk_source = f"excel:{cand['filename']}"
+                parsed.errors = [x for x in parsed.errors if x != "未解析到TK行"]
+                self.log(f"「{(m.get('subject') or '')[:40]}」正文无TK行，"
+                         f"已从 Excel 附件 {cand['filename']} 解析 {len(rows)} 行")
+                return parsed
+            excel_errors.append(f"Excel附件 {cand['filename']} 内未解析到TK号")
+        parsed.errors.extend(excel_errors)
+        return parsed
+
+    def _excel_candidates(self, m: Dict[str, Any],
+                          pool: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """同主题族邮件的 Excel 附件（先精确同名、落空再去前缀兜底，
+        与发票附件同口径），按文件名去重。"""
+        out = [c for c in self._attachment_candidates(m, pool)
+               if is_excel_attachment(c["filename"])]
+        if not out:
+            out = [c for c in self._attachment_candidates(m, pool, normalize=True)
+                   if is_excel_attachment(c["filename"])]
+        return out
+
+    def _download_attachment(self, cand: Dict[str, Any]) -> bytes:
+        urls = self.client.attachment_download_urls(
+            cand["message_id"], [cand["att"]["id"]])
+        url = urls.get(cand["att"]["id"])
+        if not url:
+            raise LarkError("mail.attachment_url", 0, -1,
+                            f"附件 {cand['filename']} 无下载链接")
+        return self.client.download_file(url, self.cfg.attachment_max_bytes)
+
     # ---------- 主流程 ----------
 
     def run(self, incremental: bool, max_pages: Optional[int] = None) -> SyncStats:
@@ -215,16 +283,20 @@ class MailSyncService:
                 self.state.save()
             return stats
 
-        # 同主题分组：有 TK 行的=业务邮件；其余（纯附件转发/引用原文的重复转发）
+        # 同主题族分组：有 TK 行的=业务邮件；其余（纯附件转发/引用原文的重复转发）
         # 只当附件来源，不重复录入；TK 行完全一致的后续邮件视为重复转发跳过；
-        # 整组都没有 TK 行时，取最早一封落异常行（保证异常可见）。
+        # 整族都没有 TK 行时，取最早一封落异常行（保证异常可见）。
+        # 2026-12-08：分组键改用去前缀主题（与附件查找口径一致）——confirm 回复是
+        # 「Re: X」、原文/发票转发是「X」「Fw: X」，全等分组会把同一族拆成两组
+        # 各录一遍（Excel 附件在原文、回复也 confirm 的场景必现重复）。
         business: List[Dict[str, Any]] = []
         carriers: List[str] = []
         groups: Dict[str, List[Dict[str, Any]]] = {}
         for m in confirms:
-            groups.setdefault(m.get("subject") or "", []).append(m)
+            groups.setdefault(normalize_subject(m.get("subject") or ""), []).append(m)
         for subject_msgs in groups.values():
-            parsed_map = {m["message_id"]: parse_confirm_email(m) for m in subject_msgs}
+            parsed_map = {m["message_id"]: self._parse_message(m, pool)
+                          for m in subject_msgs}
             seen_rows: List[tuple] = []
             biz, carry = [], []
             for m in subject_msgs:  # 已按时间旧→新
@@ -242,6 +314,8 @@ class MailSyncService:
                 business.append((m0, parsed_map[m0["message_id"]]))
 
         for m, parsed in business:
+            if parsed.tk_source:
+                stats.excel_tk += 1
             try:
                 self._process_confirm(m, parsed, pool, stats)
             except LarkError as e:
@@ -281,23 +355,29 @@ class MailSyncService:
             att_errors.append("同名邮件无附件")
         tokens: List[str] = []
         infos: List[Dict[str, str]] = []
+        # 附件下载+解析在 dry-run 也执行（下载是只读操作），只是不上传——
+        # 否则预览缺 PDF 金额/税额/发票字段，把「真跑会补齐」的行误报成
+        # 未识别发票金额（2026-12-08 Canadian Boys 实测：PDF 金额可识，
+        # dry-run 却整批判异常）。QuickBooks 链接走浏览器较重，dry-run
+        # 仍只记计划不真抓。
+        for cand in candidates:
+            try:
+                content = self._download_attachment(cand)
+            except LarkError as e:
+                att_errors.append(f"附件 {cand['filename']} 下载失败: {e}")
+                continue
+            info = extract_invoice_info(content)
+            if info:  # 全部附件都解析，末尾择优（2026-12-02）
+                infos.append(info)
+            if self.dry_run:
+                self.log(f"[dry-run] 附件 {cand['filename']} 已解析（不上传）")
+                continue
+            try:
+                tokens.append(self.client.upload_attachment(cand["filename"], content))
+                stats.attachments_uploaded += 1
+            except LarkError as e:
+                att_errors.append(f"附件 {cand['filename']} 上传失败: {e}")
         if not self.dry_run:
-            for cand in candidates:
-                urls = self.client.attachment_download_urls(
-                    cand["message_id"], [cand["att"]["id"]])
-                url = urls.get(cand["att"]["id"])
-                if not url:
-                    att_errors.append(f"附件 {cand['filename']} 无下载链接")
-                    continue
-                try:
-                    content = self.client.download_file(url, self.cfg.attachment_max_bytes)
-                    tokens.append(self.client.upload_attachment(cand["filename"], content))
-                    stats.attachments_uploaded += 1
-                    info = extract_invoice_info(content)
-                    if info:  # 全部 PDF 都解析，末尾择优（2026-12-02）
-                        infos.append(info)
-                except LarkError as e:
-                    att_errors.append(f"附件 {cand['filename']} 失败: {e}")
             for link in qb_links[:2]:  # view/print 两条链接同一发票，逐条试到取到为止
                 pdf = fetch_invoice_pdf(link)
                 if not pdf:
@@ -387,9 +467,14 @@ class MailSyncService:
         # 税名（发票级，同税种每行相同；带税但无摊分时也写出便于人工核对）
         if tax is not None:
             shared[cfg.field_tax_name] = invoice_info.get("tax_name", "")
-        # 发票名称与「发票」列附件文件名统一；发票号单独一列从 PDF 识别
+        # 发票名称与「发票」列附件文件名统一；Excel+PDF 混挂时优先取 PDF
+        # （发票=PDF，Excel 是拆分明细，2026-12-08 实踩）；
+        # 发票号单独一列从 PDF 识别
         if candidates:
-            shared[cfg.field_invoice_name] = candidates[0]["filename"]
+            pdf_names = [c["filename"] for c in candidates
+                         if c["filename"].lower().endswith(".pdf")]
+            shared[cfg.field_invoice_name] = (pdf_names[0] if pdf_names
+                                              else candidates[0]["filename"])
         elif qb_filename and tokens:
             shared[cfg.field_invoice_name] = qb_filename
         if invoice_info.get("invoice_no"):
@@ -419,8 +504,9 @@ class MailSyncService:
                 tax_note = (f" net={fields.get(cfg.field_net_amount)} "
                             f"tax={fields.get(cfg.field_tax_amount)}"
                             if i < len(tax_allocs) else "")
+                src = f" src={parsed.tk_source}" if parsed.tk_source else ""
                 self.log(f"[dry-run] create 「{subject[:40]}」 tk={tk} qty={qty} "
-                         f"alloc={alloc}{tax_note} att={len(candidates)} "
+                         f"alloc={alloc}{tax_note}{src} att={len(candidates)} "
                          f"err={errors or '无'}")
             else:
                 self.client.bitable_create_record(fields)

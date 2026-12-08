@@ -1,6 +1,6 @@
 ---
 name: lark-mail-sync
-description: This skill should be used when syncing Lark Mail settlement confirmation emails into the Lark Base (bitable) settlement table — matching emails whose subject or body contains "confirm" (case-insensitive), parsing container/TK/quantity lines, allocating invoice amounts by quantity, uploading invoice PDF attachments, and extracting vendor/currency/invoice-date fields from the PDF. Also covers archiving fully-processed settlement emails out of the inbox (move to the ARCHIVED folder, strictly limited to emails already recorded in the table), and creating GoFreight AP entries (建立应付) from bitable rows — plan the submission list first, require explicit user confirmation before submitting, dedup by invoice|TK, auto-screenshot failures. Also covers truck-dispatch (卡派) invoice reconciliation and archiving (cardispatch): read the vendor statement Excel (服务商明细), verify per-TK GoFreight AP totals (multi-vendor shared TK filtered by this row's vendor), download invoice PDFs from GoFreight only (shipment document page first, accounting-page memo fallback), archive them as vendor_dated files with global md5 dedup, and annotate results back into the original Excel (发票金额/发票情况/对账问题 columns, auto-backup, no cell coloring) — strictly read-only against GoFreight and two-phase (plan first, --yes only after user confirmation). Also covers guiding the first-time enterprise custom-app (cli_ credentials) application and permission setup, filling .env from user-pasted credentials (parsing the bitable link for APP_TOKEN/TABLE_ID), connectivity probe, incremental sync, and state rebuild after reinstall or machine change. Strictly incremental and append-only: it must never run reset-table (wipes the whole table) or backfill (full re-import that duplicates rows when local state is empty). Triggers include 邮件同步, 同步邮件, 跑一轮同步, 结算邮件, confirm邮件, TK录入, 结算录入, 多维表同步, 邮件同步SKILL, 归档已处理邮件, 归档邮件, 建立应付, 录应付, 应付录入, GoFreight, gofreight, 建立应付清单, 卡派对账, 对账归档, 服务商明细, 服务商明细对账, 卡派发票, 发票归档, 申请应用, 自建应用, 申请权限, 填配置, lark mail sync.
+description: This skill should be used when syncing Lark Mail settlement confirmation emails into the Lark Base (bitable) settlement table — matching emails whose subject or body contains "confirm" (case-insensitive), parsing container/TK/quantity lines (from the email body, or automatically from an Excel attachment when the body has no TK lines), allocating invoice amounts by quantity, uploading invoice PDF attachments, and extracting vendor/currency/invoice-date fields from the PDF. Also covers archiving fully-processed settlement emails out of the inbox (move to the ARCHIVED folder, strictly limited to emails already recorded in the table), and creating GoFreight AP entries (建立应付) from bitable rows — plan the submission list first, require explicit user confirmation before submitting, dedup by invoice|TK, auto-screenshot failures. Also covers truck-dispatch (卡派) invoice reconciliation and archiving (cardispatch): read the vendor statement Excel (服务商明细), verify per-TK GoFreight AP totals (multi-vendor shared TK filtered by this row's vendor), download invoice PDFs from GoFreight only (shipment document page first, accounting-page memo fallback), archive them as vendor_dated files with global md5 dedup, and annotate results back into the original Excel (发票金额/发票情况/对账问题 columns, auto-backup, no cell coloring) — strictly read-only against GoFreight and two-phase (plan first, --yes only after user confirmation). Also covers guiding the first-time enterprise custom-app (cli_ credentials) application and permission setup, filling .env from user-pasted credentials (parsing the bitable link for APP_TOKEN/TABLE_ID), connectivity probe, incremental sync, and state rebuild after reinstall or machine change. Strictly incremental and append-only: it must never run reset-table (wipes the whole table) or backfill (full re-import that duplicates rows when local state is empty). Triggers include 邮件同步, 同步邮件, 跑一轮同步, 结算邮件, confirm邮件, TK录入, 结算录入, 多维表同步, 邮件同步SKILL, 归档已处理邮件, 归档邮件, 建立应付, 录应付, 应付录入, GoFreight, gofreight, 建立应付清单, 卡派对账, 对账归档, 服务商明细, 服务商明细对账, 卡派发票, 发票归档, 申请应用, 自建应用, 申请权限, 填配置, lark mail sync.
 agent_created: true
 ---
 
@@ -174,11 +174,18 @@ python_venv/Scripts/python -m gofreight_ap --env-file .env cardispatch 美国服
 ## 六、输出解读
 
 - `sync` 正常输出为每封新邮件的录入计划/结果行；`无待处理 confirm 邮件。`= 邮箱里没有新确认邮件，正常。
+- **正文没有 TK 行的邮件**：自动下载同主题邮件的 Excel 附件（.xlsx/.csv）读 TK 明细
+  （v1.11.0 起；带 TK- 前缀的单元格优先，无前缀时按「TK号/JOB#」表头列读裸数字；
+  数量取「数量/托数/Qty/Pallets…」列，同一 TK 跨多行=托数求和），日志会打
+  「正文无TK行，已从 Excel 附件 … 解析 N 行」。Excel 只供 TK 行，金额/税额/发票识别
+  仍走正文与发票 PDF，口径不变。
 - 某些邮件会以「异常报错」列落表（**这是设计行为，不是故障**）：未识别 TK 行、正文与 PDF 均无金额、
-  同名邮件无附件、QuickBooks「Print or save」链接未取到PDF 等。落表后由人工在多维表里补，
-  详见 `references/录入口径.md`。同名邮件取附件自带两级兜底：精确同名落空按去前缀主题（Re:/Fw: 不分）
+  同名邮件无附件、QuickBooks「Print or save」链接未取到PDF、Excel 附件解析失败（损坏/旧版 .xls/缺依赖）等。
+  落表后由人工在多维表里补，详见 `references/录入口径.md`。同名邮件取附件自带两级兜底：精确同名落空按去前缀主题（Re:/Fw: 不分）
   再找；仍无附件且同主题邮件带 QuickBooks「Print or save」链接时自动进链接页抓发票 PDF
   （需 playwright+Chrome/Edge，未装则落异常行等下轮）。
+- `--dry-run` 附件**下载与解析照常执行**（只读操作，预览=真跑实况，含 PDF 金额/税额/发票字段），
+  只是不上传附件、不写表；QuickBooks 链接抓取较重，dry-run 仍只记计划。
 - 每行都会写「消息ID」列（系统幂等列，用户界面上通常已隐藏，别当成脏数据删掉——
   rebuild-state 靠它恢复游标）。
 - `gofreight_ap plan` 输出 = 待录清单（发票号 | TK | 供应商→编号或「自动解析」 | 金额币种 |
@@ -217,6 +224,7 @@ python_venv/Scripts/python -m gofreight_ap --env-file .env cardispatch 美国服
 | 换电脑/删了 data 目录后想同步 | 本机游标没了 | 先 `rebuild-state` 再 `sync`；**绝不能 backfill** |
 | 表里出现重复行 | 在空游标机器上跑过 backfill，或游标损坏 | 停止自动处理；提示用户人工在多维表删重复行，然后 `rebuild-state` 重建游标 |
 | 某行异常报错=「同名邮件无附件」 | 同名族（含去前缀 Re:/Fw: 匹配）真没有附件，也没有 QuickBooks「Print or save」链接可兜底 | 把该组行连同「消息ID」情况报给管理员处理，不要自行删行后重跑 backfill |
+| 某行异常报错含「Excel附件 …解析失败」 | 邮件正文没 TK 行、Excel 附件也读不出：文件损坏 / 旧版 `.xls` / 缺 openpyxl | `.xls` → 让发件人用 Excel 另存为 `.xlsx` 重发；缺依赖 → 重跑 `setup.bat`（或 `python_venv\Scripts\pip install openpyxl`）后下轮 sync 自动重试；损坏文件转人工在多维表补 TK |
 | 某行异常报错=「QuickBooks「Print or save」链接未取到PDF」 | 链接存在但抓取失败：playwright 未装 / 本机无 Chrome/Edge / 链接过期 | `pip install -r requirements-gofreight.txt` 后下轮 sync 自动重试；仍失败让用户向服务商索要 PDF |
 | sync 总说「无待处理」但邮箱里明明有 | 6 个权限没开齐（常见漏了 subject/body 读取，返回空但不报错） | 按 `references/应用申请指引.md` 第 2 步补齐权限并重新发布 |
 | pip 安装超时/失败 | 网络问题 | `setup.bat` 会自动换清华镜像重试；仍失败让用户检查网络/代理 |
