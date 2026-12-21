@@ -17,6 +17,10 @@
     `Company name: CANEXS Supply Chain Inc.` 行；vendor 跳过付款噪声行、
     剥「Company name:」前缀（服务商名称=首个非空行的特例，见提取处注释）
 
+主题优先（2026-12-21 用户拍板）：QuickBooks 发票邮件主题固定带
+`… Invoice <编号> from <公司名>`，主题命中该形状时服务商直接取 from 后
+原文（`subject_vendor()`，sync 侧接线）；主题没有 from 才回退 PDF 首行逻辑。
+
 日期歧义处理：DATE 与 DUE DATE 同时存在且两种格式都合法时，取
 「due>=date 且间隔 ≤60 天」的解释（Net 10/30 条款自洽）；
 单日期或两格式均满足时维持 MM/DD 优先，月>12 才回退 DD/MM
@@ -73,6 +77,24 @@ _RE_TAX_LINE = re.compile(
 # 只作用于首行选取（中后段同类行不动），不识别 e-Transfer 时行为与旧版一致。
 _RE_VENDOR_PAY_NOISE = re.compile(r"(?i)^e-?transfer\s*[:：]")
 _RE_VENDOR_PREFIX = re.compile(r"(?i)^company\s*name\s*[:：]\s*")
+# 主题供应商（2026-12-21 用户拍板）：「… Invoice <编号> from <公司名>」形状
+# 直接取 from 后原文；不锚定编号（Revised Invoice 4838 from … 也要命中）
+_RE_SUBJECT_VENDOR = re.compile(r"(?i)\binvoice\b.*?\bfrom\s+(.{2,})$")
+
+
+def subject_vendor(subject: str) -> Optional[str]:
+    """主题「Invoice … from X」→ X（原文原样）；没有 from 形状 → None。
+
+    供 sync 侧优先于 PDF 首行逻辑使用：主题里的公司名是 QuickBooks
+    开票方账户名，比 PDF 首行更权威（CANEXS 72 行误抓的根治口径）。
+    """
+    if not subject:
+        return None
+    m = _RE_SUBJECT_VENDOR.search(subject.strip())
+    if not m:
+        return None
+    name = m.group(1).strip()
+    return name or None
 
 
 def _remark_amount(text: str) -> Optional[str]:

@@ -2,6 +2,7 @@
 """发票 PDF 信息识别测试（夹具仿自真实发票的 pypdf 抽取文本，已全部脱敏）。"""
 from lark_mail_sync.invoice import (
     date_to_ms, extract_invoice_info, parse_invoice_text, pick_invoice_info,
+    subject_vendor,
 )
 
 # A B C Logistics 版式（Invoice 1001 原文截取）
@@ -122,6 +123,19 @@ def test_vendor_company_name_prefix_stripped_alone():
     assert info["vendor"] == "Solo Freight Ltd."
     assert info["invoice_no"] == "7"
     assert info["amount"] == "10.00"
+
+
+# 主题供应商（2026-12-21 用户拍板）：「Invoice … from X」取 from 后原文
+def test_subject_vendor_from_pattern():
+    assert subject_vendor(
+        "Fw: Invoice 4552 from CANEXS Supply Chain Inc.") == "CANEXS Supply Chain Inc."
+    assert subject_vendor(
+        "Re: Revised Invoice 4838 from BPX EXPRESS INC") == "BPX EXPRESS INC"
+    assert subject_vendor(
+        "Confirm Invoice 4552 from CANEXS Supply Chain Inc.") == "CANEXS Supply Chain Inc."
+    assert subject_vendor("Confirm charges Nov") is None    # 无 from 形状
+    assert subject_vendor("Invoice 4552 from C") is None    # from 后过短不取
+    assert subject_vendor("") is None
 
 
 # QuickBooks 两页发票（Invoice 1006 版式）：无 CURRENCY 块、尾款只有 $

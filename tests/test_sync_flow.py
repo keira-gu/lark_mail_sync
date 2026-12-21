@@ -84,6 +84,30 @@ def test_unparsable_pdf_leaves_invoice_fields_empty(tmp_path):
     assert recs[0]["发票"] == [{"file_token": "ft1"}]  # 附件本身仍正常挂
 
 
+def test_subject_from_vendor_beats_pdf(tmp_path, monkeypatch):
+    """主题带「Invoice … from X」时服务商取主题原文（2026-12-21 用户拍板，
+    CANEXS 72 行误抓的根治口径）；主题无 from 回退 PDF 首行
+    （见 test_invoice_fields_on_every_row）。"""
+    import lark_mail_sync.sync as sync_mod
+    t = FakeTransport()
+    t.file_contents["https://fake.lark.test/file/a1"] = b"PDF"
+    subj = "Re: Confirm Invoice 4552 from CANEXS Supply Chain Inc."
+    _seed(t, [
+        msg("c1", subj, body=SAMPLE_BODY),
+        msg("i1", subj, attachments=[att("a1", "Inv.pdf")]),
+    ])
+    monkeypatch.setattr(sync_mod, "extract_invoice_info", lambda content: {
+        "vendor": "E-Transfer: wrong@example.com",   # PDF 首行误抓形状
+        "currency": "CAD", "invoice_no": "4552"})
+    svc, t, _ = make_service(tmp_path, t)
+    svc.run(incremental=False)
+    recs = list(t.records.values())
+    assert len(recs) == 4
+    for r in recs:
+        assert r["服务商名称"] == "CANEXS Supply Chain Inc."   # 主题原文，非 PDF 首行
+        assert r["发票号"] == "4552"                          # 发票号仍取 PDF
+
+
 def test_invoice_pdf_amount_fallback(tmp_path, monkeypatch):
     """邮件正文无金额时回退发票 PDF 金额：发票金额/摊分照常，异常清除。"""
     import lark_mail_sync.sync as sync_mod

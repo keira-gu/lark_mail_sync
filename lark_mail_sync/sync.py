@@ -17,7 +17,7 @@ from typing import Any, Callable, Dict, List, Optional
 from .config import (
     Config, FIELD_TYPE_ATTACHMENT, FIELD_TYPE_DATETIME, FIELD_TYPE_NUMBER, FIELD_TYPE_TEXT,
 )
-from .invoice import date_to_ms, extract_invoice_info, pick_invoice_info
+from .invoice import date_to_ms, extract_invoice_info, pick_invoice_info, subject_vendor
 from .lark_client import LarkClient, LarkError, safe_filename
 from .parser import (
     ParsedEmail, allocate, body_text, confirm_typo_words, is_confirm,
@@ -492,8 +492,12 @@ class MailSyncService:
         if errors:
             shared[cfg.field_error] = "; ".join(errors)
         # 发票 PDF 识别的字段（识别不到则留空不报错）
-        if invoice_info.get("vendor"):
-            shared[cfg.field_vendor] = invoice_info["vendor"]
+        # 服务商名称（2026-12-21 用户拍板）：主题「Invoice … from <供应商>」
+        # 是权威名称（QuickBooks 发票件固定形状，CANEXS 72 行误抓的根治口径），
+        # 命中直接取主题；主题没有 from 才回退 PDF 首行逻辑（含付款噪声顺延）
+        vendor = subject_vendor(subject) or invoice_info.get("vendor")
+        if vendor:
+            shared[cfg.field_vendor] = vendor
         if invoice_info.get("our_company"):
             shared[cfg.field_our_company] = invoice_info["our_company"]
         if invoice_info.get("currency"):
