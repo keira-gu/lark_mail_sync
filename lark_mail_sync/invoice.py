@@ -12,6 +12,10 @@
     `INVOICE 17900 I`=发票号带类型后缀（I/S，空格分隔）；`DATE 06/11/2026`
     为 DD/MM（TERMS Net 10 自洽验证：06/11+10天=16/11=DUE DATE）；
     费用行 `ENTRY FEE {报关单号}`；后缀映射：I→CUSTOMS SERVICE、S→DUTY
+- CANEXS（QuickBooks，2026-12-21 实票定版，夹具已脱敏）：收款说明块压在
+    最顶——首行 `E-Transfer: 邮箱` 是付款方式，公司名在其下
+    `Company name: CANEXS Supply Chain Inc.` 行；vendor 跳过付款噪声行、
+    剥「Company name:」前缀（服务商名称=首个非空行的特例，见提取处注释）
 
 日期歧义处理：DATE 与 DUE DATE 同时存在且两种格式都合法时，取
 「due>=date 且间隔 ≤60 天」的解释（Net 10/30 条款自洽）；
@@ -63,6 +67,12 @@ _MONEY_LINE_FULL = re.compile(r"^\s*([1-9]\d{0,2}(?:,\d{3})*\.\d{2}|[1-9]\d*\.\d
 _RE_TAX_LINE = re.compile(
     r"(?i)\b(GST|HST|PST|QST|RST|VAT|SALES\s*TAX)"
     r"\s*[@(]?\s*(\d+(?:\.\d+)?)\s*%\s*\)?\s*([\d,]+\.\d{2})")
+# 服务商首行的付款噪声形状（2026-12-21 CANEXS 实票实踩，72 行误抓）：
+# QuickBooks 模板把收款说明块压在最顶，pypdf 首行抽到的是付款方式不是公司名
+# ——「E-Transfer: 邮箱」顺延跳过；「Company name:」前缀剥掉取干净公司名。
+# 只作用于首行选取（中后段同类行不动），不识别 e-Transfer 时行为与旧版一致。
+_RE_VENDOR_PAY_NOISE = re.compile(r"(?i)^e-?transfer\s*[:：]")
+_RE_VENDOR_PREFIX = re.compile(r"(?i)^company\s*name\s*[:：]\s*")
 
 
 def _remark_amount(text: str) -> Optional[str]:
@@ -174,10 +184,18 @@ def parse_invoice_text(text: str) -> Dict[str, str]:
         return info
     lines = (text or "").splitlines()
 
-    # 服务商名称：首个非空行（跳过页码行）
+    # 服务商名称：首个非空行（跳过页码行）。
+    # CANEXS 版式特例（2026-12-21 实票）：首行是「E-Transfer: …」付款噪声时
+    # 顺延到首个真实行；「Company name:」前缀剥掉（真票：E-Transfer 行下一条
+    # 就是 Company name: CANEXS Supply Chain Inc.，剥前缀=干净公司名）
     for line in lines:
         s = line.strip()
         if not s or re.match(r"(?i)^page\s+\d+", s):
+            continue
+        if _RE_VENDOR_PAY_NOISE.match(s):
+            continue
+        s = _RE_VENDOR_PREFIX.sub("", s, count=1).strip()
+        if not s:
             continue
         info["vendor"] = _clean_company(s)
         break

@@ -86,6 +86,44 @@ def test_northline_invoice_ddmm_dates():
     assert info["due_date"] == "2026-11-17"
 
 
+# CANEXS 版式（2026-12-21 实票定版，夹具已脱敏）：QuickBooks 模板把收款说明
+# 块压在最顶——首行 E-Transfer 付款方式曾把 72 行服务商误抓成
+# 「E-Transfer: xxx@example.com」（表内 4552~4555 整批）；
+# 公司名在「Company name:」行，BILL TO SHIP TO 同行拼接
+CANEXS_TEXT = """E-Transfer: billing@canexs.example
+Company name: CANEXS Supply Chain Inc.
+Canadian dollar account:
+Bank name:  Example Bank;  Institution number 003; Branch number：06032
+CANEXS Supply Chain Inc.
+5-225 Example Blvd
+Etobicoke ON  M9W 1R2
+GST/HST Registration No.: 794461350RT0001
+BILL TO SHIP TO
+Flow-x International Canada Inc.
+6830 Columbus Rd
+INVOICE 4552
+DATE 12/05/2026
+DUE DATE 12/19/2026
+BALANCE DUE CAD 325.00"""
+
+
+def test_canexs_etransfer_header_not_vendor():
+    info = parse_invoice_text(CANEXS_TEXT)
+    assert info["vendor"] == "CANEXS Supply Chain Inc."   # E-Transfer 已跳过、前缀已剥
+    assert info["our_company"] == "Flow-x International Canada Inc."
+    assert info["invoice_no"] == "4552"
+    assert info["amount"] == "325.00"
+    assert info["currency"] == "CAD"
+
+
+def test_vendor_company_name_prefix_stripped_alone():
+    # 「Company name:」前缀剥离不依赖 E-Transfer 行同时出现
+    info = parse_invoice_text("Company name: Solo Freight Ltd.\nINVOICE 7\nTOTAL 10.00")
+    assert info["vendor"] == "Solo Freight Ltd."
+    assert info["invoice_no"] == "7"
+    assert info["amount"] == "10.00"
+
+
 # QuickBooks 两页发票（Invoice 1006 版式）：无 CURRENCY 块、尾款只有 $
 QUICKBOOKS_TEXT = """Page 1 of 2
  A B C Logistics
