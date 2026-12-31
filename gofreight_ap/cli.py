@@ -24,8 +24,9 @@ except Exception:
 from lark_mail_sync.config import Config, ConfigError, load_env_file
 from lark_mail_sync.lark_client import LarkClient, LarkError
 
+from .amend import AmendResult, plan_amend_jobs, run_amend_batch
 from .plan import ApState, build_plan, parse_vendor_map, rows_from_bitable
-from .submit import GfConfig, parse_fee_code, run_batch
+from .submit import GfConfig, mapped_fee_code, parse_fee_code, parse_fee_item_map, run_batch
 from .vendors import VendorCache, merged_map
 
 
@@ -55,10 +56,12 @@ def _gather(args) -> tuple:
     vendor_map = merged_map(parse_vendor_map(_gf(raw, "GOFREIGHT_VENDOR_MAP")), vendor_cache)
     state = ApState(_gf(raw, "GOFREIGHT_STATE_PATH", "data/gofreight_state.json"))
     tax_fee_code, tax_fee_name = parse_fee_code(_gf(raw, "GOFREIGHT_TAX_FEE_CODE"))
+    fee_item_map = parse_fee_item_map(_gf(raw, "GOFREIGHT_FEE_ITEM_MAP"))
     gfc = GfConfig(
         base_url=base.rstrip("/"), user=user, password=pwd,
         fee_code=fee_code,
         tax_fee_code=tax_fee_code, tax_fee_name=tax_fee_name,
+        fee_item_map=fee_item_map,
         shot_dir=_gf(raw, "GOFREIGHT_SHOT_DIR", "runtime-outputs/gofreight"),
         browser_state=_gf(raw, "GOFREIGHT_BROWSER_STATE", "runtime-outputs/gofreight/state.json"),
         shot_mode=_gf(raw, "GOFREIGHT_SHOT_MODE", "always") or "always",
@@ -82,20 +85,31 @@ def _plan(args) -> int:
             skipped += [(r.key, "缺税额费用代码（.env GOFREIGHT_TAX_FEE_CODE），带税行转人工")
                         for r in taxed]
             todo = [r for r in todo if r.tax_amount <= 0]
+    if gfc.fee_item_map:   # 费用项非空但未映射：绝不拿默认代码盲提交（红线）
+        unmapped = [r for r in todo if r.fee_item
+                    and " ".join(r.fee_item.upper().split()) not in gfc.fee_item_map]
+        if unmapped:
+            skipped += [(r.key, f"费用项未映射（.env GOFREIGHT_FEE_ITEM_MAP）：{r.fee_item}")
+                        for r in unmapped]
+            drop = {r.key for r in unmapped}
+            todo = [r for r in todo if r.key not in drop]
     if args.limit:
         extra = todo[args.limit:]
         skipped += [(r.key, "超出 --limit 本轮不录") for r in extra]
         todo = todo[: args.limit]
 
     print(f"GoFreight 建立应付计划：待录 {len(todo)} 行，跳过 {len(skipped)} 行"
-          f"（数量 1 × 单价；无税 1 行 ×{gfc.fee_code}，带税 2 行："
-          f"不含税 ×{gfc.fee_code} + 税额 ×{gfc.tax_fee_code or '未配'}）")
+          f"（数量 1 × 单价；主费用行按费用项映射选码 [{len(gfc.fee_item_map)} 项]，"
+          f"未配/留空 ×{gfc.fee_code}；带税 2 行：不含税 ×映射代码 "
+          f"+ 税额 ×{gfc.tax_fee_code or '未配'}）")
     for i, r in enumerate(todo, 1):
         v = vendor_map.get(r.vendor)
         dest = v["code"] if v else "自动解析"
-        amt = f"{r.amount:.2f}"
+        amt = f"{r.amount:.2f} ×{mapped_fee_code(r, gfc)}"
+        if r.fee_item:
+            amt += f"（{r.fee_item}）"
         if r.tax_amount > 0:   # 带税拆两行（各自费用代码，2026-12-04）
-            amt += (f"（不含税 {r.net_amount:.2f} ×{gfc.fee_code}"
+            amt += (f"（不含税 {r.net_amount:.2f} ×{mapped_fee_code(r, gfc)}"
                     f" + {r.tax_name or '税'} {r.tax_amount:.2f} ×{gfc.tax_fee_code}）")
         print(f"  {i:2d}) 发票{r.invoice_no} | {r.tk} | {r.vendor}→{dest} "
               f"| {amt} {r.currency} | 开票{r.invoice_date:%Y-%m-%d} "
@@ -270,6 +284,58 @@ def cmd_cardispatch(args) -> int:
     return 1 if (n("READ_FAIL") + n("FAIL")) else 0
 
 
+def cmd_amend(args) -> int:
+    """改已入账应付的费用代码（amend）：按表内「费用项-结算手动提供」映射回改。
+    缺 --yes 只出计划；逐行独立，改完记账进 gofreight_state.json（幂等）。"""
+    cfg, vendor_map, state, gfc, raw, vendor_cache = _gather(args)
+    client = LarkClient(cfg)
+    rows = rows_from_bitable(client, cfg)
+    if args.invoice:
+        rows = [r for r in rows if r.invoice_no in set(args.invoice)]
+    if args.tk:
+        rows = [r for r in rows if r.tk in set(args.tk)]
+    jobs, skipped, counts = plan_amend_jobs(rows, gfc, set(state.entries))
+    if args.limit:
+        extra = jobs[args.limit:]
+        skipped += [(j.row.key, "超出 --limit 本轮不改") for j in extra]
+        jobs = jobs[: args.limit]
+
+    print(f"GoFreight 应付修订计划：{len(jobs)} 行待改，跳过 {len(skipped)} 行"
+          f"（只改费用行「费用代码」格：默认码 {gfc.fee_code} → 表内费用项映射值；"
+          f"金额/日期/供应商不动；未计入 {counts}）")
+    for i, j in enumerate(jobs, 1):
+        r = j.row
+        print(f"  {i:2d}) 发票{r.invoice_no} | {r.tk} | {r.vendor[:30]} | "
+              f"{gfc.fee_code} → {j.target}（{r.fee_item}）"
+              f"{' | 税拆两行只动净额行' if r.tax_amount > 0 else ''}")
+    for key, why in skipped:
+        print(f"   - {key} ：{why}")
+    if not jobs:
+        return 0
+    if not args.yes:
+        print("\n以上为计划，未执行。确认后加 --yes（建议先 --limit 2 小批实测再放全量）。")
+        return 0
+
+    def on_result(res: AmendResult) -> None:
+        if res.status in ("OK", "ALREADY"):   # 账单确实存在：并进账本（不覆盖原提交记录）
+            old = state.entries.get(res.row.key, {})
+            state.entries[res.row.key] = {**old, "amend": {
+                "bill_id": res.bill_id, "target": res.target,
+                "before": res.before, "after": res.after,
+                "amended_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}}
+            state.save()
+
+    results = run_amend_batch(jobs, gfc, on_result)
+    n = lambda s: sum(1 for r in results if r.status == s)  # noqa: E731
+    print(f"\n完成：改好 {n('OK')} / 本已正确 {n('ALREADY')} / 无账单 {n('NO_BILL')} / "
+          f"异码转人工 {n('NOTHING')} / 失败 {n('FAIL')}")
+    for s in ("NO_BILL", "NOTHING", "FAIL"):
+        for r in results:
+            if r.status == s:
+                print(f"  {s} {r.row.key}：{r.note}")
+    return 1 if n("FAIL") else 0
+
+
 def cmd_mark(args) -> int:
     if not args.invoice or not args.tk:
         print("mark 需要 --invoice 和 --tk")
@@ -303,6 +369,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     sp.add_argument("--tk", required=True)
     sp.add_argument("--note", default="")
 
+    sp = sub.add_parser("amend", help="改已入账应付的费用代码（按表内费用项映射，--yes 执行）")
+    sp.add_argument("--yes", action="store_true", help="确认执行（缺省只出计划）")
+    _add_filters(sp)
+
     sp = sub.add_parser("memo", help="给已记账的行补传发票备忘录")
     sp.add_argument("--yes", action="store_true", help="确认执行（缺省只出计划）")
     _add_filters(sp)
@@ -322,7 +392,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = p.parse_args(argv)
     try:
         return {"plan": cmd_plan, "submit": cmd_submit, "mark": cmd_mark,
-                "memo": cmd_memo, "cardispatch": cmd_cardispatch}.get(args.cmd, cmd_plan)(args)
+                "memo": cmd_memo, "cardispatch": cmd_cardispatch,
+                "amend": cmd_amend}.get(args.cmd, cmd_plan)(args)
     except (ConfigError, ValueError) as e:
         print(f"配置错误：{e}")
         return 2

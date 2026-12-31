@@ -76,6 +76,8 @@ class FakeCfg:
     field_tax_name = "税名"
     field_tax_amount = "税额"
     field_net_amount = "不含税金额"
+    field_fee_item = "费用项-结算手动提供"
+    field_uploaded = "是否上传系统"
 
 
 def test_rows_read_invoice_files_filters_invalid_entries():

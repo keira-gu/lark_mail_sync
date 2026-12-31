@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import tempfile
 import time
@@ -43,6 +44,10 @@ class GfConfig:
     # tax_fee_name=冒号后的费用名称 → 校验/补填「费用描述」列（空=不校验）
     tax_fee_code: str = ""
     tax_fee_name: str = ""
+    # 费用项映射（GOFREIGHT_FEE_ITEM_MAP，2026-12-31）：表内「费用项-结算手动提供」
+    # （大写归一键）→ GoFreight 费用代码；空/未命中回退 fee_code（口径不变）。
+    # 非空未命中的行在 plan 端拦下转人工，绝不拿默认代码盲提交
+    fee_item_map: Dict[str, str] = field(default_factory=dict)
     shot_dir: str = "runtime-outputs/gofreight"
     browser_state: str = "runtime-outputs/gofreight/state.json"
     # 截图模式（2026-12-07）：always=每步留痕（现状默认，审计证据完整）；
@@ -65,6 +70,33 @@ def parse_fee_code(raw: str) -> Tuple[str, str]:
         code, _, name = raw.partition(":")
         return code.strip(), name.strip()
     return raw, ""
+
+
+def parse_fee_item_map(raw: str) -> Dict[str, str]:
+    """GOFREIGHT_FEE_ITEM_MAP 值 → {费用项(大写归一): GoFreight费用代码}。
+
+    JSON 形如 {"CUSTOMS SERVICE": "CC01", "Drayage Fee": "DR01"}；
+    键统一大写（表内手填大小写/空格不敏感，如「Drayage fee」「CUSTOMS  SERVICE」），
+    值纯代码（费用名称由 GoFreight 选码后自动带出）。空串/未配 → 空映射（原行为）。"""
+    raw = (raw or "").strip()
+    if not raw:
+        return {}
+    d = json.loads(raw)
+    if not isinstance(d, dict):
+        raise ValueError("GOFREIGHT_FEE_ITEM_MAP 必须是 {费用项: GoFreight费用代码} JSON")
+    out: Dict[str, str] = {}
+    for k, v in d.items():
+        key, code = " ".join(str(k).upper().split()), str(v).strip()
+        if not key or not code:
+            raise ValueError(f"费用项映射不完整：{k!r} → {v!r}")
+        out[key] = code
+    return out
+
+
+def mapped_fee_code(row: ApRow, cfg: GfConfig) -> str:
+    """无税主费用行的费用代码：表内「费用项-结算手动提供」命中映射用映射代码；
+    留空或未命中 → GOFREIGHT_FEE_CODE 兜底（未命中行已被 plan 拦下，到不了这里）。"""
+    return cfg.fee_item_map.get(" ".join(row.fee_item.upper().split()), cfg.fee_code)
 
 
 @dataclass
@@ -266,17 +298,19 @@ def gf_session_lock(cfg: "GfConfig", wait_seconds: Optional[float] = None):
 
 
 def fee_lines(row: ApRow, cfg: GfConfig) -> List[Tuple[float, str, str]]:
-    """费用行清单 [(金额, 费用代码, 费用名称)]（用户口径 2026-12-04）：
+    """费用行清单 [(金额, 费用代码, 费用名称)]（用户口径 2026-12-04；2026-12-31
+    主费用行改按表内「费用项-结算手动提供」映射选码）：
 
-    - 无税：[(摊分金额, GOFREIGHT_FEE_CODE, "")]（原行为）
-    - 带税（税额>0）：两行——不含税金额 ×GOFREIGHT_FEE_CODE、
+    - 无税：[(摊分金额, mapped_fee_code(row), "")]
+    - 带税（税额>0）：两行——不含税金额 ×mapped_fee_code(row)、
       税额 ×GOFREIGHT_TAX_FEE_CODE（费用描述=费用名称）
+    费用项留空/未配映射时 mapped_fee_code=GOFREIGHT_FEE_CODE（原行为不变）。
     金额 ≤0 的部分跳过（某侧为 0 时少录一行，避免 0 价费用行过不了校验）。"""
     if row.tax_amount > 0:
-        parts = [(row.net_amount, cfg.fee_code, ""),
+        parts = [(row.net_amount, mapped_fee_code(row, cfg), ""),
                  (row.tax_amount, cfg.tax_fee_code, cfg.tax_fee_name)]
     else:
-        parts = [(row.amount, cfg.fee_code, "")]
+        parts = [(row.amount, mapped_fee_code(row, cfg), "")]
     return [(round(a, 2), code, name) for a, code, name in parts if a > 0]
 
 
@@ -492,8 +526,9 @@ def submit_one(page, row: ApRow, vendor: Optional[Dict[str, str]], cfg: GfConfig
     vendor=None 时在供应商下拉自动解析编码（唯一候选且名称吻合才采用并缓存，
     失败转人工——录错供应商=挂错账，绝不瞎选）。
     日期口径：发布日期=发票日期=开票日期；到期=发票DUE date。
-    费用行口径：数量 1 × 单价；带税（税额>0）录两行——不含税金额 ×
-    GOFREIGHT_FEE_CODE、税额 ×GOFREIGHT_TAX_FEE_CODE（费用描述=费用名称，
+    费用行口径：数量 1 × 单价；主费用行按表内「费用项-结算手动提供」映射选码
+    （GOFREIGHT_FEE_ITEM_MAP，留空/未命中回退 GOFREIGHT_FEE_CODE）；带税（税额>0）
+    录两行——不含税金额 ×映射代码、税额 ×GOFREIGHT_TAX_FEE_CODE（费用描述=费用名称，
     2026-12-04 用户口径）。"""
     mmdd = lambda d: d.strftime("%m-%d-%Y")  # noqa: E731 — 表单格式 MM-DD-YYYY
     url = (f"{cfg.base_url}/accounting/invoice/entry?mbl={row.tk}&type=B"

@@ -145,6 +145,8 @@ class FakeCfg:
     field_tax_name = "税名"
     field_tax_amount = "税额"
     field_net_amount = "不含税金额"
+    field_fee_item = "费用项-结算手动提供"
+    field_uploaded = "是否上传系统"
 
 
 def test_rows_from_bitable_shapes():
@@ -210,6 +212,14 @@ def test_rows_from_bitable_tax_columns_optional():
         "发票号": "1001", "TK号": "TK-1", "摊分金额": "15.42"}}]
     r = rows_from_bitable(FakeClient(recs), FakeCfg())[0]
     assert r.tax_name == "" and r.tax_amount == 0.0 and r.net_amount == 0.0
+
+
+def test_rows_from_bitable_reads_uploaded_checkbox():
+    recs = [{"record_id": "r", "fields": {
+        "发票号": "1001", "TK号": "TK-1", "摊分金额": "15.42",
+        "是否上传系统": True}}]
+    r = rows_from_bitable(FakeClient(recs), FakeCfg())[0]
+    assert r.uploaded is True
 
 
 def test_taxed_row_into_todo_when_identity_holds():
@@ -278,3 +288,121 @@ def test_fee_lines_tax_row_without_name_still_splits():
                    fee_code="FF01", tax_fee_code="TT01")   # 只配代码没配名称
     r = row(amount=78.75, tax_amount=3.75, net_amount=75.0)
     assert fee_lines(r, cfg) == [(75.0, "FF01", ""), (3.75, "TT01", "")]
+
+
+# ---------- 费用项映射（2026-12-31：表内费用项 → GoFreight 费用代码） ----------
+
+def test_parse_fee_item_map_normalizes_keys():
+    from gofreight_ap.submit import parse_fee_item_map
+    m = parse_fee_item_map('{"CUSTOMS SERVICE": "CC01", "Drayage Fee": "DR01"}')
+    assert m == {"CUSTOMS SERVICE": "CC01", "DRAYAGE FEE": "DR01"}
+
+
+def test_parse_fee_item_map_empty_and_blank():
+    from gofreight_ap.submit import parse_fee_item_map
+    assert parse_fee_item_map("") == {}
+    assert parse_fee_item_map("   ") == {}
+
+
+def test_parse_fee_item_map_incomplete_rejected():
+    from gofreight_ap.submit import parse_fee_item_map
+    with pytest.raises(ValueError, match="不完整"):
+        parse_fee_item_map('{"X": ""}')
+
+
+def test_rows_from_bitable_reads_fee_item_column():
+    recs = [{"record_id": "r", "fields": {
+        "发票号": "9001 S", "TK号": "TK-20990011", "摊分金额": "931.90",
+        "费用项-结算手动提供": [{"text": "DUTY"}]}}]
+    r = rows_from_bitable(FakeClient(recs), FakeCfg())[0]
+    assert r.fee_item == "DUTY"
+
+
+def test_rows_from_bitable_fee_item_optional():
+    recs = [{"record_id": "r", "fields": {
+        "发票号": "1001", "TK号": "TK-1", "摊分金额": "15.42"}}]
+    r = rows_from_bitable(FakeClient(recs), FakeCfg())[0]
+    assert r.fee_item == ""
+
+
+def test_fee_lines_uses_mapped_code_when_fee_item_set():
+    from gofreight_ap.submit import GfConfig, fee_lines, parse_fee_item_map
+    cfg = GfConfig(base_url="https://gf.test", user="u", password="p",
+                   fee_code="FF01", tax_fee_code="TT01", tax_fee_name="TEST DUTY",
+                   fee_item_map=parse_fee_item_map('{"DUTY": "DT01"}'))
+    # 表内费用项命中映射 → 主费用行（无税行/不含税行）用映射代码
+    assert fee_lines(row(fee_item="DUTY", amount=931.90), cfg) == [(931.90, "DT01", "")]
+    # 键大小写不敏感（表内手填「duty」也命中）
+    assert fee_lines(row(fee_item="duty", amount=10.0), cfg) == [(10.0, "DT01", "")]
+    # 带税行：不含税行用映射代码，税额行仍用税额专用代码
+    r = row(fee_item="DUTY", amount=78.75, tax_amount=3.75, net_amount=75.0)
+    assert fee_lines(r, cfg) == [(75.0, "DT01", ""), (3.75, "TT01", "TEST DUTY")]
+
+
+def test_fee_lines_falls_back_without_fee_item_or_map():
+    from gofreight_ap.submit import GfConfig, fee_lines
+    # 费用项留空 → 默认代码（原行为不变）
+    cfg = GfConfig(base_url="https://gf.test", user="u", password="p",
+                   fee_code="FF01", fee_item_map={"DUTY": "DT01"})
+    assert fee_lines(row(), cfg) == [(15.42, "FF01", "")]
+
+
+# ---------- amend 计划（2026-12-31：已入账应付费用代码回改） ----------
+
+def _am_cfg():
+    from gofreight_ap.submit import GfConfig, parse_fee_item_map
+    return GfConfig(base_url="https://gf.test", user="u", password="p",
+                    fee_code="FF01",
+                    fee_item_map=parse_fee_item_map(
+                        '{"DUTY": "TT01", "CUSTOMS SERVICE": "CC01"}'))
+
+
+def test_plan_amend_jobs_picks_posted_mapped_rows():
+    from gofreight_ap.amend import plan_amend_jobs
+    cfg = _am_cfg()
+    rows = [
+        row(invoice_no="9001 S", tk="TK-1", fee_item="DUTY", uploaded=True),
+        row(invoice_no="9002 I", tk="TK-2", fee_item="CUSTOMS SERVICE"),  # 没勾没账本
+        row(invoice_no="9003", tk="TK-3", fee_item=""),                    # 费用项空
+    ]
+    jobs, skipped, counts = plan_amend_jobs(rows, cfg, submitted=set())
+    assert [(j.row.key, j.target) for j in jobs] == [("9001 S|TK-1", "TT01")]
+    assert not skipped
+
+
+def test_plan_amend_jobs_ledger_counts_as_posted():
+    from gofreight_ap.amend import plan_amend_jobs
+    cfg = _am_cfg()
+    rows = [row(invoice_no="9001 S", tk="TK-1", fee_item="DUTY", uploaded=False)]
+    jobs, _, _ = plan_amend_jobs(rows, cfg, submitted={"9001 S|TK-1"})
+    assert len(jobs) == 1
+
+
+def test_plan_amend_jobs_skips_unmapped_and_default_target():
+    from gofreight_ap.amend import plan_amend_jobs
+    cfg = _am_cfg()
+    rows = [
+        row(invoice_no="1", tk="TK-1", fee_item="关税"),          # 未映射 → skipped
+        row(invoice_no="2", tk="TK-2", fee_item="customs service",
+            uploaded=True),                                       # 键归一命中 CC01
+    ]
+    jobs, skipped, _ = plan_amend_jobs(rows, cfg, submitted=set())
+    assert [(j.row.key, j.target) for j in jobs] == [("2|TK-2", "CC01")]
+    assert skipped == [("1|TK-1", skipped[0][1])] and "未映射" in skipped[0][1]
+
+
+def test_plan_amend_jobs_dedupes_repeated_bitable_rows():
+    from gofreight_ap.amend import plan_amend_jobs
+    cfg = _am_cfg()
+    rows = [row(invoice_no="9004", tk="TK-1", fee_item="DUTY", uploaded=True),
+            row(invoice_no="9004", tk="TK-1", fee_item="DUTY", uploaded=True)]
+    jobs, _, _ = plan_amend_jobs(rows, cfg, submitted=set())
+    assert len(jobs) == 1
+
+
+def test_code_of_line():
+    from gofreight_ap.amend import code_of_line
+    assert code_of_line("FF01: SOME FEE...") == "FF01"
+    assert code_of_line("TT01: TAX DUTY") == "TT01"
+    assert code_of_line("EFSC") == "EFSC"
+    assert code_of_line("") == ""

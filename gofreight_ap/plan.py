@@ -33,6 +33,13 @@ class ApRow:
     net_amount: float = 0.0
     # 「发票」附件列原始取值：[{file_token, name, size, ...}]（无附件=空）
     invoice_files: List[Dict] = field(default_factory=list)
+    # 「费用项-结算手动提供」原值（2026-12-31 起）：submit 端按
+    # GOFREIGHT_FEE_ITEM_MAP 映射成 GoFreight 费用代码；空=用默认
+    # GOFREIGHT_FEE_CODE，非空但未映射=转人工（plan 拦下，绝不瞎选代码）
+    fee_item: str = ""
+    # 「是否上传系统」复选框（表内业务口径=应付应已成立）；amend 用它判断
+    # 账单应已存在（账本不在册但勾了的行=早期提交/人工勾选，照样回改）
+    uploaded: bool = False
 
     @property
     def key(self) -> str:
@@ -113,6 +120,8 @@ def rows_from_bitable(client, cfg) -> List[ApRow]:
             net_amount=net_amount,
             invoice_files=[a for a in (f.get(cfg.field_invoice_file) or [])
                            if isinstance(a, dict) and a.get("file_token")],
+            fee_item=txt(f.get(cfg.field_fee_item)).strip(),
+            uploaded=txt(f.get(cfg.field_uploaded)).strip().lower() == "true",
         ))
     return rows
 

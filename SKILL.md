@@ -1,6 +1,6 @@
 ---
 name: lark-mail-sync
-description: This skill should be used when syncing Lark Mail settlement confirmation emails into the Lark Base (bitable) settlement table — matching emails whose subject or body contains "confirm" (case-insensitive), parsing container/TK/quantity lines (from the email body, or automatically from an Excel attachment when the body has no TK lines), allocating invoice amounts by quantity, uploading invoice PDF attachments, and extracting vendor/currency/invoice-date fields from the PDF. Also covers archiving fully-processed settlement emails out of the inbox (move to the ARCHIVED folder, strictly limited to emails already recorded in the table), and creating GoFreight AP entries (建立应付) from bitable rows — plan the submission list first, require explicit user confirmation before submitting, dedup by invoice|TK, auto-screenshot failures. Also covers truck-dispatch (卡派) invoice reconciliation and archiving (cardispatch): read the vendor statement Excel (服务商明细), verify per-TK GoFreight AP totals (multi-vendor shared TK filtered by this row's vendor), download invoice PDFs from GoFreight only (shipment document page first, accounting-page memo fallback), archive them as vendor_dated files with global md5 dedup, and annotate results back into the original Excel (发票金额/发票情况/对账问题 columns, auto-backup, no cell coloring) — strictly read-only against GoFreight and two-phase (plan first, --yes only after user confirmation). Also covers guiding the first-time enterprise custom-app (cli_ credentials) application and permission setup, filling .env from user-pasted credentials (parsing the bitable link for APP_TOKEN/TABLE_ID), connectivity probe, incremental sync, and state rebuild after reinstall or machine change. Strictly incremental and append-only: it must never run reset-table (wipes the whole table) or backfill (full re-import that duplicates rows when local state is empty). Triggers include 邮件同步, 同步邮件, 跑一轮同步, 结算邮件, confirm邮件, TK录入, 结算录入, 多维表同步, 邮件同步SKILL, 归档已处理邮件, 归档邮件, 建立应付, 录应付, 应付录入, GoFreight, gofreight, 建立应付清单, 卡派对账, 对账归档, 服务商明细, 服务商明细对账, 卡派发票, 发票归档, 申请应用, 自建应用, 申请权限, 填配置, lark mail sync.
+description: This skill should be used when syncing Lark Mail settlement confirmation emails into the Lark Base (bitable) settlement table — matching emails whose subject or body contains "confirm" (case-insensitive), parsing container/TK/quantity lines (from the email body, or automatically from an Excel attachment when the body has no TK lines), allocating invoice amounts by quantity, uploading invoice PDF attachments, and extracting vendor/currency/invoice-date fields from the PDF. Also covers archiving fully-processed settlement emails out of the inbox (move to the ARCHIVED folder, strictly limited to emails already recorded in the table), and creating GoFreight AP entries (建立应付) from bitable rows — plan the submission list first, require explicit user confirmation before submitting, dedup by invoice|TK, auto-screenshot failures; the bitable 费用项 column (费用项-结算手动提供) drives the GoFreight fee code via the GOFREIGHT_FEE_ITEM_MAP mapping (empty → default code, unmapped → human review). Also covers amending already-posted GoFreight APs (amend 回改应付) when that column is corrected afterwards — locate the posted bill on the TK accounting page by invoice+vendor, change only the fee-code cell with amount read-back guards (never touch amounts/dates/vendor), idempotent via the same ledger, strictly two-phase (plan first, --yes only after user confirmation). Also covers truck-dispatch (卡派) invoice reconciliation and archiving (cardispatch): read the vendor statement Excel (服务商明细), verify per-TK GoFreight AP totals (multi-vendor shared TK filtered by this row's vendor), download invoice PDFs from GoFreight only (shipment document page first, accounting-page memo fallback), archive them as vendor_dated files with global md5 dedup, and annotate results back into the original Excel (发票金额/发票情况/对账问题 columns, auto-backup, no cell coloring) — strictly read-only against GoFreight and two-phase (plan first, --yes only after user confirmation). Also covers guiding the first-time enterprise custom-app (cli_ credentials) application and permission setup, filling .env from user-pasted credentials (parsing the bitable link for APP_TOKEN/TABLE_ID), connectivity probe, incremental sync, and state rebuild after reinstall or machine change. Strictly incremental and append-only: it must never run reset-table (wipes the whole table) or backfill (full re-import that duplicates rows when local state is empty). Triggers include 邮件同步, 同步邮件, 跑一轮同步, 结算邮件, confirm邮件, TK录入, 结算录入, 多维表同步, 邮件同步SKILL, 归档已处理邮件, 归档邮件, 建立应付, 录应付, 应付录入, GoFreight, gofreight, 建立应付清单, 费用项, 改费用项, 修改费用代码, 改费用代码, 修正费用项, 回改应付, 改已入账应付, amend, 卡派对账, 对账归档, 服务商明细, 服务商明细对账, 卡派发票, 发票归档, 申请应用, 自建应用, 申请权限, 填配置, lark mail sync.
 agent_created: true
 ---
 
@@ -32,6 +32,11 @@ agent_created: true
     删除 GoFreight 任何数据；同样两段式（先计划，用户确认后才 `--yes`）。对原 Excel 也只写
     「发票金额 / 发票情况 / 对账问题」三列，且写前自动备份，其余列绝不碰；附件**只从
     GoFreight 取**（会计页文件中心优先 → 备忘录兜底），不从多维表或邮箱另拉。
+12. **回改已入账应付（amend）必须两段式，且只许改费用代码**：先 `amend` 出修订计划给用户看，
+    **用户明确确认后才** `amend --yes`。只改费用行的「费用代码」一格——金额/数量/币种/日期/
+    供应商一概不碰（工具有三重金额读回守卫，漂移即放弃转人工）；`NO_BILL`（表内勾了已上传
+    但系统里没这单）和 `NOTHING`（费用行是别的代码）一律转人工，绝不代建、绝不盲改。
+    业务只想改多维表本身的，改表就行，别动 GoFreight。
 
 ## 二、适用场景
 
@@ -42,6 +47,11 @@ agent_created: true
   仍可基于表内现状出清单，但要注明「本轮未同步、可能缺最新邮件」）→
   ②`gofreight_ap plan` 出清单 → ③**用户确认一句后**才 `submit --yes` → ④收尾汇报
   （口径与流程见 `references/建立应付指引.md`）
+- 业务说「表里的费用项我改了，把已经录进系统的那几行也改过来 / 修正已录应付的费用代码 /
+  回改应付」→ **两段式 `gofreight_ap amend`**：先出修订计划（默认码→表内费用项映射的目标码，
+  逐行发票号|TK）→ **用户确认后**才 `amend --yes`（建议先 `--limit 2` 小批看一眼再放全量）。
+  只改费用代码一格；收尾汇报 OK/ALREADY/NO_BILL/NOTHING/FAIL 各态
+  （口径与流程见 `references/建立应付指引.md` 二点五节）
 - 业务说「卡派对账 / 对账归档 / 服务商明细对账 / 把卡派发票下下来」→
   `gofreight_ap cardispatch`（**Excel 参数可以整个省略**：工具自动发现最新的《服务商明细》
   表——当前目录/桌面/下载/文档里名字含「服务商明细」的 .xlsx，排除备份和对账结果变体，
@@ -130,6 +140,8 @@ python_venv\Scripts\python -m lark_mail_sync --env-file .env fields --ensure
 python_venv\Scripts\python -m gofreight_ap --env-file .env plan
 python_venv\Scripts\python -m gofreight_ap --env-file .env submit
 python_venv\Scripts\python -m gofreight_ap --env-file .env submit --yes
+python_venv\Scripts\python -m gofreight_ap --env-file .env amend
+python_venv\Scripts\python -m gofreight_ap --env-file .env amend --yes
 python_venv\Scripts\python -m gofreight_ap --env-file .env mark --invoice 1001 --tk TK-20990011
 python_venv\Scripts\python -m gofreight_ap --env-file .env cardispatch 美国服务商明细.xlsx
 ```
@@ -145,6 +157,7 @@ python_venv/Scripts/python -m lark_mail_sync --env-file .env archive
 python_venv/Scripts/python -m lark_mail_sync --env-file .env rebuild-state
 python_venv/Scripts/python -m gofreight_ap --env-file .env plan
 python_venv/Scripts/python -m gofreight_ap --env-file .env submit --yes
+python_venv/Scripts/python -m gofreight_ap --env-file .env amend --yes
 python_venv/Scripts/python -m gofreight_ap --env-file .env cardispatch 美国服务商明细.xlsx
 ```
 
@@ -159,6 +172,8 @@ python_venv/Scripts/python -m gofreight_ap --env-file .env cardispatch 美国服
 | `gofreight_ap submit` | 不带 `--yes` 时同样只出计划 | 想再看一遍清单时 |
 | `gofreight_ap submit --yes` | **逐行真提交**（每行独立，失败自动跳下一行并截图） | 用户确认计划之后 |
 | `gofreight_ap submit --yes --dry` | 只填表单不点储存（联调） | 几乎不用 |
+| `gofreight_ap amend` | **回改已入账应付的费用代码**计划（表内费用项改过、行已录入系统时用；默认码→映射目标码，只改费用代码格） | 业务改了表内费用项、要求把已录系统的行也改过来时 |
+| `gofreight_ap amend --yes [--limit 2]` | 真执行修订：会计页按发票号+供应商定位账单→改码→金额三次读回守卫→储存→重开读回终验→记账（幂等）；OK/ALREADY/NO_BILL/NOTHING/FAIL 五态，NO_BILL=系统里根本没这单（表内错勾，转人工） | 用户确认修订计划之后（先 `--limit 2` 小批再放全量） |
 | `gofreight_ap memo` | 给**已记账**的行补传发票备忘录（不带 `--yes` 只出计划；不动应付） | submit 时备忘录失败的行、补历史欠账时 |
 | `gofreight_ap mark --invoice N --tk TK-x` | 手工补记「已建立应付」进防重账本 | 管理员告知某笔已录过时 |
 | `gofreight_ap cardispatch [excel]` | 读《服务商明细》Excel → 逐 TK 读 GoFreight 应付**核对金额** → 下载发票附件归档（**只从 GoFreight 取**：会计页「文件中心」优先→备忘录兜底；不带 `--yes` 只出计划；**只读核对+下载，不写 GoFreight**）。**Excel 参数可省略**（v1.5.9）：自动发现最新的《服务商明细》表（当前目录/桌面/下载/文档，排除备份/对账结果变体取最近修改）；给了参数则按文件名自动定位或完整路径直用 | 每轮卡派对账归档 |
@@ -203,6 +218,12 @@ python_venv/Scripts/python -m gofreight_ap --env-file .env cardispatch 美国服
   「标题=发票号」的条目并上传多维表「发票」附件列的 PDF（多 TK 摊分每 TK 各一份；
   目标文件已挂过的不重传）。**备忘录失败不影响应付记账**——汇总里会列「备忘录未传」
   清单，跑 `gofreight_ap memo --yes` 补传即可；多维表无附件列取值的行自动跳过备忘录。
+- `gofreight_ap amend --yes` 五态输出：**OK**=改好（日志列 before/after 费用行）；
+  **ALREADY**=已是目标码（重跑幂等）；**NO_BILL**=会计页无这张发票号的应付
+  （表内勾了「是否上传系统」但系统里没这单——错勾/漏录，转人工核对，**绝不代建**）；
+  **NOTHING**=账单费用行是别的代码（非默认码非目标码），涉及金额不许盲改，转人工；
+  **FAIL**=某步失败（截图留证）。单行失败不中断批次；金额全程三重读回守卫，
+  漂移一分钱就放弃储存转人工——这是「只许改代码不许动钱」的硬保证。
 - `gofreight_ap cardispatch` 每行输出 `TK 服务商 → 状态 备注`，七态：
   **OK**=金额核对通过；**MISMATCH**=GoFreight 合计与明细不符（对账清单标红，附件照下）；
   **NO_BILL**=该 TK 无本供应商账单（含多供应商共 TK、账全是别家的情况）；
@@ -255,7 +276,7 @@ python_venv/Scripts/python -m gofreight_ap --env-file .env cardispatch 美国服
 录入哪些列、金额怎么摊分、发票字段从 PDF 怎么识别、防重规则——全部在
 **`references/录入口径.md`**。回答业务任何「这列为什么是这个值」之前先读它；
 口径本身不要凭感觉改，业务要改口径时让用户找管理员（口径改动需重发新版包）。
-建立应付的口径（发布日期/费用代码/数量单价/币种/防重/供应商映射）——全部在
+建立应付的口径（发布日期/费用代码/数量单价/币种/防重/供应商映射/已入账应付回改 amend）——全部在
 **`references/建立应付指引.md`**。
 卡派对账归档的口径（Excel 列匹配 / 金额核对 / 附件来源 / 归档命名与去重 / PDF 金额
 识别 / 结果标注）——全部在 **`references/卡派对账指引.md`**。
